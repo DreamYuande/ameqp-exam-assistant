@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMEQP AI 作答助手
 // @namespace    local.ameqp.ai
-// @version      1.0.0
+// @version      1.1.0
 // @description  读取当前题目并调用 DeepSeek / OpenAI 兼容接口作答，支持手动作答、下一题与自动作答
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Info.aspx*
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Enter.aspx*
@@ -18,17 +18,21 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var STORE_KEY = 'ameqp_ai_settings_v1';
   var RUNTIME_KEY = 'ameqp_ai_runtime_v1';
+  var PANEL_KEY = 'ameqp_ai_panel_v1';
+  var AUTO_COOLDOWN_MS = 3000;
+  var FIXED_MAX_TOKENS = 8192;
+  var FIXED_TEMPERATURE = 0.2;
+  var REASONING_LEVELS = ['default', 'low', 'medium', 'high'];
 
   var DEFAULT_SETTINGS = {
     provider: 'deepseek',
     baseUrl: 'https://api.deepseek.com/v1',
     apiKey: '',
     model: 'deepseek-chat',
-    maxTokens: 1024,
-    temperature: 0.2
+    reasoningEffort: 'default'
   };
 
   // 自定义接口默认值参考常见中转配置，可在设置里随意修改。
@@ -316,36 +320,68 @@
       .replace(/\/chat\/completions$/i, '');
     s.apiKey = String(s.apiKey || '').trim();
     s.model = String(s.model || '').trim();
-    var mt = parseInt(s.maxTokens, 10);
-    s.maxTokens = isNaN(mt) ? 1024 : Math.max(1, Math.min(8192, mt));
-    var t = Number(s.temperature);
-    s.temperature = isNaN(t) ? 0.2 : Math.max(0, Math.min(2, t));
+    s.reasoningEffort = REASONING_LEVELS.indexOf(String(s.reasoningEffort || 'default')) >= 0
+      ? String(s.reasoningEffort || 'default')
+      : 'default';
     return s;
   }
 
   function loadRuntime() {
-    var def = { autoAnswer: false, autoNext: false, lastAttemptKey: '' };
+    var def = { running: false, lastAttemptKey: '', pendingKey: '', readyAt: 0 };
     var raw = runtimeMem;
     try { if (raw == null && typeof sessionStorage !== 'undefined') raw = sessionStorage.getItem(RUNTIME_KEY); } catch (e) { /* ignore */ }
     if (!raw) return def;
     try {
       var o = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      // lastAttemptKey 不跨刷新保留：刷新后用 3 秒冷却重新作答当前题，避免卡死。
       return {
-        autoAnswer: !!o.autoAnswer,
-        autoNext: !!o.autoNext,
-        lastAttemptKey: String(o.lastAttemptKey || '')
+        running: !!o.running,
+        lastAttemptKey: '',
+        pendingKey: String(o.pendingKey || ''),
+        readyAt: Number(o.readyAt) || 0
       };
     } catch (e2) { return def; }
   }
 
   function saveRuntime() {
     var raw = JSON.stringify({
-      autoAnswer: !!state.auto.autoAnswer,
-      autoNext: !!state.auto.autoNext,
-      lastAttemptKey: state.auto.lastAttemptKey || ''
+      running: !!state.auto.running,
+      pendingKey: state.auto.pendingKey || '',
+      readyAt: state.auto.readyAt || 0
     });
     runtimeMem = raw;
     try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(RUNTIME_KEY, raw); } catch (e) { /* ignore */ }
+  }
+
+  function loadPanelState() {
+    var def = { minimized: false, left: null, top: null };
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        var raw = sessionStorage.getItem(PANEL_KEY);
+        if (raw) {
+          var o = JSON.parse(raw);
+          return {
+            minimized: !!o.minimized,
+            left: typeof o.left === 'number' ? o.left : null,
+            top: typeof o.top === 'number' ? o.top : null
+          };
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return def;
+  }
+
+  function savePanelState() {
+    if (!ui.host || !state.panel) return;
+    try {
+      var rect = ui.host.getBoundingClientRect();
+      state.panel.minimized = ui.panel.classList.contains('collapsed');
+      state.panel.left = Math.round(rect.left);
+      state.panel.top = Math.round(rect.top);
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(PANEL_KEY, JSON.stringify(state.panel));
+      }
+    } catch (e) { /* ignore */ }
   }
 
   function joinUrl(base, path) {
@@ -398,10 +434,13 @@
     var payload = {
       model: settings.model,
       messages: buildMessages(q),
-      temperature: settings.temperature,
-      max_tokens: settings.maxTokens,
+      temperature: FIXED_TEMPERATURE,
+      max_tokens: FIXED_MAX_TOKENS,
       stream: false
     };
+    if (settings.reasoningEffort && settings.reasoningEffort !== 'default') {
+      payload.reasoning_effort = settings.reasoningEffort;
+    }
     return gmRequest({
       method: 'POST',
       url: url,
@@ -665,6 +704,7 @@
     lastAnswer: null,
     auto: null,
     models: [],
+    panel: null,
     mounting: false
   };
 
@@ -689,61 +729,58 @@
     return `
 :host { all: initial; }
 * { box-sizing: border-box; }
-.panel { width: 350px; max-width: calc(100vw - 24px); background: #fff; border-radius: 16px; box-shadow: 0 12px 40px rgba(15,23,42,.24), 0 0 0 1px rgba(15,23,42,.06); color: #1f2937; font: 13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; overflow: hidden; }
-.panel.collapsed .tabs, .panel.collapsed .statusbar, .panel.collapsed .body { display: none; }
-.hdr { display: flex; align-items: center; gap: 8px; padding: 12px 12px 6px; }
-.logo { width: 26px; height: 26px; border-radius: 8px; background: #1f2937; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; flex: none; }
-.title { font-weight: 650; font-size: 14px; color: #111827; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ver { font-weight: 500; font-size: 11px; color: #6b7280; background: #f3f4f6; border-radius: 6px; padding: 1px 6px; margin-left: 4px; }
-.icon-btn { border: 0; background: #f3f4f6; color: #374151; width: 26px; height: 26px; border-radius: 8px; cursor: pointer; font-size: 14px; line-height: 1; }
+.panel { width: 300px; max-width: calc(100vw - 16px); background: #fff; border-radius: 12px; box-shadow: 0 8px 28px rgba(15,23,42,.22), 0 0 0 1px rgba(15,23,42,.06); color: #1f2937; font: 12px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; overflow: hidden; }
+.panel.collapsed { width: auto; }
+.panel.collapsed .title, .panel.collapsed .tabs, .panel.collapsed .statusbar, .panel.collapsed .body { display: none; }
+.panel.collapsed .hdr { padding: 6px 8px; gap: 6px; }
+.hdr { display: flex; align-items: center; gap: 6px; padding: 9px 10px 5px; cursor: move; user-select: none; touch-action: none; }
+.logo { width: 22px; height: 22px; border-radius: 7px; background: #1f2937; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; flex: none; }
+.title { font-weight: 650; font-size: 12.5px; color: #111827; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ver { font-weight: 500; font-size: 10px; color: #6b7280; background: #f3f4f6; border-radius: 5px; padding: 0 4px; margin-left: 3px; }
+.icon-btn { border: 0; background: #f3f4f6; color: #374151; width: 22px; height: 22px; border-radius: 7px; cursor: pointer; font-size: 13px; line-height: 1; flex: none; }
 .icon-btn:hover { background: #e5e7eb; }
-.statusbar { display: flex; align-items: center; gap: 6px; padding: 0 14px 8px; font-size: 12px; color: #6b7280; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex: none; }
+.statusbar { display: flex; align-items: center; gap: 5px; padding: 0 11px 6px; font-size: 11px; color: #6b7280; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; flex: none; }
 .dot.ok { background: #10b981; } .dot.busy { background: #3b82f6; } .dot.error { background: #ef4444; }
-.tabs { display: flex; gap: 4px; margin: 0 10px 10px; padding: 4px; background: #f3f4f6; border-radius: 10px; }
-.tab { flex: 1; border: 0; background: transparent; padding: 6px 0; border-radius: 8px; cursor: pointer; font: inherit; color: #6b7280; }
-.tab.active { background: #fff; color: #111827; font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
-.body { padding: 0 10px 10px; max-height: calc(100vh - 170px); overflow-y: auto; }
+.tabs { display: flex; gap: 3px; margin: 0 8px 7px; padding: 3px; background: #f3f4f6; border-radius: 8px; }
+.tab { flex: 1; border: 0; background: transparent; padding: 4px 0; border-radius: 6px; cursor: pointer; font: inherit; color: #6b7280; }
+.tab.active { background: #fff; color: #111827; font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.body { padding: 0 8px 8px; max-height: calc(100vh - 140px); overflow-y: auto; }
 .pane[hidden] { display: none; }
-.card { border: 1px solid #eef0f3; border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; background: #fff; }
-.cap { font-size: 11px; color: #9ca3af; font-weight: 500; margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; }
-#qStem { font-size: 13px; color: #1f2937; white-space: pre-wrap; word-break: break-word; max-height: 92px; overflow-y: auto; }
+.card { border: 1px solid #eef0f3; border-radius: 9px; padding: 7px 9px; margin-bottom: 6px; background: #fff; }
+.cap { font-size: 10.5px; color: #9ca3af; font-weight: 500; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }
+#qStem { font-size: 12px; color: #1f2937; white-space: pre-wrap; word-break: break-word; max-height: 68px; overflow-y: auto; }
 .answer-card { background: #f0f7ff; border-color: #dbeafe; }
-#ansMain { font-size: 18px; font-weight: 700; color: #1d4ed8; white-space: pre-wrap; word-break: break-word; }
-#ansExplain { font-size: 12px; color: #64748b; margin-top: 4px; white-space: pre-wrap; word-break: break-word; max-height: 72px; overflow-y: auto; }
-.btn-row { display: flex; gap: 8px; margin: 10px 0 8px; }
-.btn { flex: 1; border: 1px solid #e5e7eb; background: #fff; color: #374151; border-radius: 10px; padding: 9px 10px; font: inherit; font-weight: 600; cursor: pointer; }
+#ansMain { font-size: 15px; font-weight: 700; color: #1d4ed8; white-space: pre-wrap; word-break: break-word; max-height: 60px; overflow-y: auto; }
+#ansExplain { font-size: 11px; color: #64748b; margin-top: 2px; white-space: pre-wrap; word-break: break-word; max-height: 48px; overflow-y: auto; }
+.btn-row { display: flex; gap: 6px; margin: 7px 0 6px; }
+.btn { flex: 1; border: 1px solid #e5e7eb; background: #fff; color: #374151; border-radius: 8px; padding: 7px 8px; font: inherit; font-weight: 600; cursor: pointer; }
 .btn:hover { background: #f9fafb; }
-.btn.primary { flex: 1.4; background: #2563eb; border-color: #2563eb; color: #fff; }
+.btn.primary { flex: 1.3; background: #2563eb; border-color: #2563eb; color: #fff; }
 .btn.primary:hover { background: #1d4ed8; }
+.btn.auto { width: 100%; margin-bottom: 5px; }
+.btn.auto.running { background: #fee2e2; border-color: #fca5a5; color: #b91c1c; }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
-.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border: 1px solid #eef0f3; border-radius: 12px; margin-bottom: 8px; }
-.toggle-row .t { font-weight: 500; color: #1f2937; }
-.toggle-row small { display: block; color: #9ca3af; font-size: 11px; font-weight: 400; margin-top: 1px; }
-.switch { position: relative; display: inline-block; width: 36px; height: 20px; flex: none; }
-.switch input { opacity: 0; width: 0; height: 0; position: absolute; }
-.slider { position: absolute; inset: 0; background: #d1d5db; border-radius: 999px; transition: .18s; cursor: pointer; }
-.slider:before { content: ''; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; background: #fff; border-radius: 50%; transition: .18s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
-.switch input:checked + .slider { background: #22c55e; }
-.switch input:checked + .slider:before { transform: translateX(16px); }
-.field { margin-bottom: 10px; }
-.field > label.cap { display: block; margin-bottom: 4px; }
-.field input[type=text], .field input[type=password], .field input[type=number], .field select { width: 100%; border: 1px solid #e5e7eb; border-radius: 8px; padding: 7px 8px; font: inherit; color: #111827; background: #fff; outline: none; }
+.hint { font-size: 10px; color: #9ca3af; margin-top: 2px; }
+#autoHint { font-size: 10.5px; color: #6b7280; margin: 1px 2px 7px; min-height: 14px; }
+.field { margin-bottom: 7px; }
+.field > label.cap { display: block; margin-bottom: 3px; }
+.field input[type=text], .field input[type=password], .field input[type=number], .field select { width: 100%; border: 1px solid #e5e7eb; border-radius: 7px; padding: 5px 7px; font: inherit; color: #111827; background: #fff; outline: none; }
 .field input:focus, .field select:focus { border-color: #93c5fd; box-shadow: 0 0 0 2px rgba(59,130,246,.12); }
-.row2 { display: flex; gap: 8px; align-items: center; }
+.row2 { display: flex; gap: 6px; align-items: center; }
 .row2 > * { flex: 1; min-width: 0; }
-.row2 > .key-eye { flex: none; }
-.key-eye { display: flex; align-items: center; gap: 4px; font-size: 12px; color: #2563eb; white-space: nowrap; cursor: pointer; }
-.linkbtn { border: 1px solid #e5e7eb; background: #fff; color: #374151; border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer; }
+.row2 > .key-eye, .row2 > .linkbtn { flex: none; }
+.key-eye { display: flex; align-items: center; gap: 3px; font-size: 11px; color: #2563eb; white-space: nowrap; cursor: pointer; }
+.linkbtn { border: 1px solid #e5e7eb; background: #fff; color: #374151; border-radius: 7px; padding: 5px 8px; font: inherit; cursor: pointer; white-space: nowrap; }
 .linkbtn:hover { background: #f9fafb; }
 .linkbtn:disabled { opacity: .55; cursor: not-allowed; }
-.hint { font-size: 11px; color: #9ca3af; }
-.test-status { font-size: 12px; color: #6b7280; margin-top: 6px; min-height: 18px; }
+.test-status { font-size: 11px; color: #6b7280; margin-top: 4px; min-height: 16px; }
 .test-status.ok { color: #059669; } .test-status.err { color: #dc2626; } .test-status.busy { color: #2563eb; }
-.logbox { height: 190px; overflow-y: auto; background: #0f172a; color: #cbd5e1; border-radius: 10px; padding: 8px 10px; font: 11px/1.6 ui-monospace,Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
-.logline { margin-bottom: 2px; }
+.logbox { height: 150px; overflow-y: auto; background: #0f172a; color: #cbd5e1; border-radius: 8px; padding: 6px 8px; font: 10.5px/1.5 ui-monospace,Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
+.logline { margin-bottom: 1px; }
 .logline.err { color: #fca5a5; } .logline.ok { color: #86efac; }
-.muted { color: #9ca3af; font-size: 12px; }
+.muted { color: #9ca3af; font-size: 11px; }
+[hidden] { display: none !important; }
 `;
   }
 
@@ -771,17 +808,28 @@
   function buildUI() {
     var host = document.createElement('div');
     host.id = 'ameqp-ai-root';
-    host.style.cssText = 'position:fixed;top:70px;right:14px;z-index:2147483646;';
+    var pos = state.panel || { minimized: false, left: null, top: null };
+    var hostStyle = 'position:fixed;z-index:2147483646;';
+    if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+      var maxLeft = Math.max(0, window.innerWidth - 60);
+      var maxTop = Math.max(0, window.innerHeight - 36);
+      pos.left = Math.min(Math.max(0, pos.left), maxLeft);
+      pos.top = Math.min(Math.max(0, pos.top), maxTop);
+      hostStyle += 'left:' + pos.left + 'px;top:' + pos.top + 'px;';
+    } else {
+      hostStyle += 'top:62px;right:10px;';
+    }
+    host.style.cssText = hostStyle;
     var root = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
     ui.host = host;
     ui.root = root;
     ui.shadow = root;
 
     root.appendChild(el('style', { text: css() }));
-    var panel = el('div', { class: 'panel' });
+    var panel = el('div', { class: 'panel' + (pos.minimized ? ' collapsed' : '') });
 
     // 头部
-    var btnMin = el('button', { class: 'icon-btn', title: '收起/展开', text: '—' });
+    var btnMin = el('button', { class: 'icon-btn', title: pos.minimized ? '展开' : '最小化', text: '—' });
     var statusDot = el('span', { class: 'dot' });
     var statusText = el('span', { id: 'statusText', text: '未配置 API' });
     var header = el('div', { class: 'hdr' }, [
@@ -809,9 +857,9 @@
     var ansExplain = el('div', { id: 'ansExplain', text: '' });
     var btnAnswer = el('button', { class: 'btn primary', id: 'btnAnswer', text: '作答' });
     var btnNext = el('button', { class: 'btn', id: 'btnNext', text: '下一题' });
-    var tgAuto = el('input', { type: 'checkbox', id: 'tgAuto' });
-    var tgAutoNext = el('input', { type: 'checkbox', id: 'tgAutoNext' });
-    var hint = el('div', { class: 'hint', text: '提示：只作答当前页题目；“下一题”由本面板或页面按钮触发，交卷始终需要手动。' });
+    var btnAuto = el('button', { class: 'btn auto', id: 'btnAuto', text: '▶ 自动作答' });
+    var autoHint = el('div', { id: 'autoHint' });
+    var hint = el('div', { class: 'hint', text: '提示：AI 答案请自行核对；交卷始终需要手动。' });
 
     var answerPane = el('section', { class: 'pane', 'data-pane': 'answer' }, [
       el('div', { class: 'card' }, [
@@ -824,20 +872,14 @@
         ansExplain
       ]),
       el('div', { class: 'btn-row' }, [btnAnswer, btnNext]),
-      el('div', { class: 'toggle-row' }, [
-        el('div', { class: 't' }, ['自动作答', el('small', { text: '题目切换后自动读题并作答' })]),
-        el('label', { class: 'switch' }, [tgAuto, el('span', { class: 'slider' })])
-      ]),
-      el('div', { class: 'toggle-row' }, [
-        el('div', { class: 't' }, ['答完自动下一题', el('small', { text: '最后一题不会自动交卷' })]),
-        el('label', { class: 'switch' }, [tgAutoNext, el('span', { class: 'slider' })])
-      ]),
+      btnAuto,
+      autoHint,
       hint
     ]);
 
     // ---- 日志 pane ----
     var logBox = el('div', { class: 'logbox', id: 'logBox' });
-    var btnClearLog = el('button', { class: 'linkbtn', text: '清空日志', style: 'margin-bottom:8px;' });
+    var btnClearLog = el('button', { class: 'linkbtn', text: '清空日志', style: 'margin-bottom:6px;' });
     var logsPane = el('section', { class: 'pane', 'data-pane': 'logs', hidden: true }, [btnClearLog, logBox]);
 
     // ---- 设置 pane ----
@@ -848,13 +890,17 @@
     var baseInput = el('input', { type: 'text', id: 'setBaseUrl', placeholder: 'https://api.deepseek.com/v1' });
     var keyInput = el('input', { type: 'password', id: 'setApiKey', placeholder: 'sk-...' });
     var keyEye = el('input', { type: 'checkbox', id: 'setKeyEye' });
-    var modelInput = el('input', { type: 'text', id: 'setModel', placeholder: 'deepseek-chat' });
-    var modelList = el('datalist', { id: 'ameqp-ai-models' });
+    var modelSelect = el('select', { id: 'setModel' });
+    var modelCustom = el('input', { type: 'text', id: 'setModelCustom', placeholder: '输入模型名称', hidden: true });
+    var reasoningSel = el('select', { id: 'setReasoning' }, [
+      el('option', { value: 'default', text: '默认（不传）' }),
+      el('option', { value: 'low', text: '低 (low)' }),
+      el('option', { value: 'medium', text: '中 (medium)' }),
+      el('option', { value: 'high', text: '高 (high)' })
+    ]);
     var btnTest = el('button', { class: 'linkbtn', id: 'btnTest', text: '测试接口' });
     var btnModels = el('button', { class: 'linkbtn', id: 'btnModels', text: '拉取模型' });
     var testStatus = el('div', { class: 'test-status', id: 'testStatus', text: '未检测' });
-    var maxTokensInput = el('input', { type: 'number', id: 'setMaxTokens', min: '1', max: '8192', step: '1' });
-    var temperatureInput = el('input', { type: 'number', id: 'setTemperature', min: '0', max: '2', step: '0.1' });
     var btnSave = el('button', { class: 'btn primary', id: 'btnSave', text: '保存配置' });
 
     var settingsPane = el('section', { class: 'pane', 'data-pane': 'settings', hidden: true }, [
@@ -874,20 +920,17 @@
         ])
       ]),
       el('div', { class: 'field' }, [
-        el('label', { class: 'cap', text: '模型名称' }),
-        modelInput,
-        modelList
+        el('label', { class: 'cap', text: '模型' }),
+        el('div', { class: 'row2' }, [modelSelect, btnModels]),
+        modelCustom
       ]),
       el('div', { class: 'field' }, [
-        el('div', { class: 'row2' }, [btnTest, btnModels]),
+        el('label', { class: 'cap', text: '思考等级' }),
+        reasoningSel
+      ]),
+      el('div', { class: 'field' }, [
+        btnTest,
         testStatus
-      ]),
-      el('div', { class: 'field' }, [
-        el('label', { class: 'cap', text: '更多模型参数' }),
-        el('div', { class: 'row2' }, [
-          el('div', {}, [el('label', { class: 'cap', text: 'max_tokens' }), maxTokensInput]),
-          el('div', {}, [el('label', { class: 'cap', text: 'temperature' }), temperatureInput])
-        ])
       ]),
       btnSave
     ]);
@@ -901,6 +944,7 @@
     document.body.appendChild(host);
 
     ui.panel = panel;
+    ui.header = header;
     ui.btnMin = btnMin;
     ui.statusDot = statusDot;
     ui.statusText = statusText;
@@ -914,35 +958,77 @@
     ui.ansExplain = ansExplain;
     ui.btnAnswer = btnAnswer;
     ui.btnNext = btnNext;
-    ui.tgAuto = tgAuto;
-    ui.tgAutoNext = tgAutoNext;
+    ui.btnAuto = btnAuto;
+    ui.autoHint = autoHint;
     ui.logBox = logBox;
     ui.provider = providerSel;
     ui.baseUrl = baseInput;
     ui.apiKey = keyInput;
     ui.keyEye = keyEye;
-    ui.model = modelInput;
-    ui.maxTokens = maxTokensInput;
-    ui.temperature = temperatureInput;
+    ui.modelSelect = modelSelect;
+    ui.modelCustom = modelCustom;
+    ui.reasoning = reasoningSel;
     ui.testStatus = testStatus;
     ui.btnTest = btnTest;
     ui.btnModels = btnModels;
     ui.btnSave = btnSave;
     ui.btnClearLog = btnClearLog;
-    ui.modelList = modelList;
 
     bindUI();
     fillForm();
-    renderToggles();
     renderAnswer();
     renderLogs();
+    updateAutoButton();
     updateHeaderStatus();
+  }
+
+  function enableDrag(handle) {
+    var drag = null;
+
+    handle.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('.icon-btn')) return;
+      var rect = ui.host.getBoundingClientRect();
+      drag = { x: e.clientX, y: e.clientY, left: rect.left, top: rect.top };
+      ui.host.style.left = rect.left + 'px';
+      ui.host.style.top = rect.top + 'px';
+      ui.host.style.right = 'auto';
+      try { handle.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      e.preventDefault();
+    });
+
+    handle.addEventListener('pointermove', function (e) {
+      if (!drag) return;
+      var x = drag.left + (e.clientX - drag.x);
+      var y = drag.top + (e.clientY - drag.y);
+      var width = ui.panel.getBoundingClientRect().width || 300;
+      var maxX = Math.max(0, window.innerWidth - Math.min(width, window.innerWidth));
+      var maxY = Math.max(0, window.innerHeight - 36);
+      ui.host.style.left = Math.min(Math.max(0, x), maxX) + 'px';
+      ui.host.style.top = Math.min(Math.max(0, y), maxY) + 'px';
+      e.preventDefault();
+    });
+
+    function end(e) {
+      if (!drag) return;
+      drag = null;
+      try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      savePanelState();
+    }
+
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
   }
 
   function bindUI() {
     ui.btnMin.addEventListener('click', function () {
-      ui.panel.classList.toggle('collapsed');
+      var minimized = !ui.panel.classList.contains('collapsed');
+      ui.panel.classList.toggle('collapsed', minimized);
+      ui.btnMin.title = minimized ? '展开' : '最小化';
+      if (state.panel) state.panel.minimized = minimized;
+      savePanelState();
     });
+    enableDrag(ui.header);
 
     ui.tabBar.addEventListener('click', function (e) {
       var btn = e.target.closest ? e.target.closest('.tab') : null;
@@ -954,44 +1040,44 @@
 
     ui.btnAnswer.addEventListener('click', function () {
       if (state.busy) return;
+      if (state.auto.running) stopAuto('已停止自动作答，转为手动');
       applyFormToSettings();
       var q = readQuestion();
       if (!q) { log('未检测到题目，请确认当前在考试作答页', 'err'); return; }
       state.auto.lastAttemptKey = q.key;
+      state.auto.pendingKey = '';
+      state.auto.readyAt = 0;
       saveRuntime();
-      runAnswer(q);
+      runAnswer(q, { auto: false });
     });
 
-    ui.btnNext.addEventListener('click', function () { goNext(); });
+    ui.btnNext.addEventListener('click', function () { goNext(false); });
     ui.btnClearLog.addEventListener('click', function () { logs = []; renderLogs(); });
-
-    ui.tgAuto.addEventListener('change', function () {
-      state.auto.autoAnswer = !!ui.tgAuto.checked;
-      if (state.auto.autoAnswer) state.auto.lastAttemptKey = '';
-      saveRuntime();
-      log('自动作答：' + (state.auto.autoAnswer ? '已开启' : '已关闭'));
-      if (state.auto.autoAnswer) tick();
-    });
-    ui.tgAutoNext.addEventListener('change', function () {
-      state.auto.autoNext = !!ui.tgAutoNext.checked;
-      saveRuntime();
-      log('答完自动下一题：' + (state.auto.autoNext ? '已开启' : '已关闭'));
-    });
+    ui.btnAuto.addEventListener('click', function () { toggleAuto(); });
 
     ui.provider.addEventListener('change', function () {
       var preset = PROVIDERS[ui.provider.value];
       if (preset) {
         ui.baseUrl.value = preset.baseUrl;
-        ui.model.value = preset.model;
+        renderModelSelect(preset.model);
       }
       applyFormToSettings();
     });
 
     ui.baseUrl.addEventListener('change', applyFormToSettings);
     ui.apiKey.addEventListener('change', applyFormToSettings);
-    ui.model.addEventListener('change', applyFormToSettings);
-    ui.maxTokens.addEventListener('change', applyFormToSettings);
-    ui.temperature.addEventListener('change', applyFormToSettings);
+    ui.reasoning.addEventListener('change', applyFormToSettings);
+    ui.modelSelect.addEventListener('change', function () {
+      var custom = ui.modelSelect.value === '__custom__';
+      ui.modelCustom.hidden = !custom;
+      if (custom) {
+        if (!ui.modelCustom.value) ui.modelCustom.value = state.settings.model || '';
+        ui.modelCustom.focus();
+      } else {
+        applyFormToSettings();
+      }
+    });
+    ui.modelCustom.addEventListener('change', applyFormToSettings);
 
     ui.keyEye.addEventListener('change', function () {
       ui.apiKey.type = ui.keyEye.checked ? 'text' : 'password';
@@ -1011,11 +1097,46 @@
     ui.provider.value = s.provider;
     ui.baseUrl.value = s.baseUrl;
     ui.apiKey.value = s.apiKey;
-    ui.model.value = s.model;
-    ui.maxTokens.value = String(s.maxTokens);
-    ui.temperature.value = String(s.temperature);
-    ui.tgAuto.checked = !!state.auto.autoAnswer;
-    ui.tgAutoNext.checked = !!state.auto.autoNext;
+    renderModelSelect(s.model);
+    ui.reasoning.value = s.reasoningEffort || 'default';
+  }
+
+  function getSelectedModel() {
+    var v = ui.modelSelect.value;
+    if (v === '__custom__') return String(ui.modelCustom.value || '').trim();
+    return String(v || '').trim();
+  }
+
+  function renderModelSelect(preferred) {
+    if (!ui.modelSelect) return;
+    var sel = ui.modelSelect;
+    sel.textContent = '';
+    var list = (state.models || []).slice();
+    var cur = String(preferred != null ? preferred : (getSelectedModel() || state.settings.model || '')).trim();
+    if (cur && list.indexOf(cur) < 0) list.unshift(cur);
+    list.forEach(function (id) {
+      var opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = id;
+      sel.appendChild(opt);
+    });
+    var customOpt = document.createElement('option');
+    customOpt.value = '__custom__';
+    customOpt.textContent = '手动输入模型…';
+    sel.appendChild(customOpt);
+    if (cur && list.indexOf(cur) >= 0) {
+      sel.value = cur;
+      ui.modelCustom.value = cur;
+      ui.modelCustom.hidden = true;
+    } else if (list.length) {
+      sel.value = list[0];
+      ui.modelCustom.value = list[0];
+      ui.modelCustom.hidden = true;
+    } else {
+      sel.value = '__custom__';
+      ui.modelCustom.value = cur;
+      ui.modelCustom.hidden = false;
+    }
   }
 
   function readFormSettings() {
@@ -1023,9 +1144,8 @@
       provider: ui.provider.value,
       baseUrl: ui.baseUrl.value,
       apiKey: ui.apiKey.value,
-      model: ui.model.value,
-      maxTokens: ui.maxTokens.value,
-      temperature: ui.temperature.value
+      model: getSelectedModel(),
+      reasoningEffort: ui.reasoning.value
     });
   }
 
@@ -1035,10 +1155,61 @@
     updateHeaderStatus();
   }
 
-  function renderToggles() {
-    if (!ui.tgAuto) return;
-    ui.tgAuto.checked = !!state.auto.autoAnswer;
-    ui.tgAutoNext.checked = !!state.auto.autoNext;
+  function updateAutoHint() {
+    if (!ui.autoHint) return;
+    var running = !!(state.auto && state.auto.running);
+    if (!running) {
+      ui.autoHint.textContent = '开启后每题等待 3 秒自动作答并进入下一题；最后一题不自动交卷。';
+      return;
+    }
+    if (state.busy) { ui.autoHint.textContent = 'AI 思考中…'; return; }
+    var remain = Math.ceil((state.auto.readyAt - Date.now()) / 1000);
+    if (state.auto.readyAt > Date.now() && remain > 0) ui.autoHint.textContent = '等待 ' + remain + 's 后自动作答…';
+    else if (state.auto.pendingKey) ui.autoHint.textContent = '准备自动作答…';
+    else ui.autoHint.textContent = '自动作答进行中';
+  }
+
+  function updateAutoButton() {
+    if (!ui.btnAuto) return;
+    var running = !!(state.auto && state.auto.running);
+    ui.btnAuto.textContent = running ? '■ 停止自动作答' : '▶ 自动作答';
+    ui.btnAuto.classList.toggle('running', running);
+    updateAutoHint();
+  }
+
+  function stopAuto(reason) {
+    state.auto.running = false;
+    state.auto.pendingKey = '';
+    state.auto.readyAt = 0;
+    saveRuntime();
+    updateAutoButton();
+    if (reason) log(reason);
+    updateHeaderStatus();
+  }
+
+  function startAuto() {
+    if (state.busy) {
+      log('AI 正在思考中，请稍候再开启自动作答');
+      return;
+    }
+    var s = state.settings;
+    if (!s.baseUrl || !s.apiKey || !s.model) {
+      log('请先在“设置”中填写接口地址、API Key 并选择模型', 'err');
+      return;
+    }
+    state.auto.running = true;
+    state.auto.lastAttemptKey = '';
+    state.auto.pendingKey = '';
+    state.auto.readyAt = 0;
+    saveRuntime();
+    updateAutoButton();
+    log('已开启自动作答：每题等待 ' + (AUTO_COOLDOWN_MS / 1000) + ' 秒后作答并进入下一题');
+    tick();
+  }
+
+  function toggleAuto() {
+    if (state.auto.running) stopAuto('已停止自动作答');
+    else startAuto();
   }
 
   function renderQuestion(q) {
@@ -1111,16 +1282,6 @@
     if (ui.btnNext) ui.btnNext.disabled = busy;
   }
 
-  function renderModels() {
-    if (!ui.modelList) return;
-    ui.modelList.textContent = '';
-    state.models.forEach(function (id) {
-      var opt = document.createElement('option');
-      opt.value = id;
-      ui.modelList.appendChild(opt);
-    });
-  }
-
   async function checkModels(fillList) {
     applyFormToSettings();
     var s = state.settings;
@@ -1142,9 +1303,9 @@
       try { data = JSON.parse(res.text); } catch (e) { data = null; }
       var list = (data && (data.data || data.models)) || [];
       state.models = list.map(function (m) { return (m && (m.id || m.name)) || ''; }).filter(Boolean);
-      renderModels();
+      renderModelSelect(state.settings.model);
       setTestStatus('接口正常' + (state.models.length ? ' · ' + state.models.length + ' 个模型' : ''), 'ok');
-      log('接口检测通过' + (fillList && state.models.length ? '，已拉取 ' + state.models.length + ' 个模型' : ''), 'ok');
+      log('接口检测通过' + (fillList && state.models.length ? '，已拉取 ' + state.models.length + ' 个模型，可在“模型”下拉框选择' : ''), 'ok');
     } catch (err) {
       var msg = err && err.message ? err.message : String(err);
       setTestStatus('失败：' + msg, 'err');
@@ -1159,13 +1320,14 @@
     return String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   }
 
-  async function runAnswer(q) {
+  async function runAnswer(q, opts) {
     if (state.busy) return;
     state.busy = true;
     state.lastError = '';
     state.lastAnswer = null;
     setBusyUI(true);
     renderAnswer();
+    updateAutoHint();
     updateHeaderStatus();
     log('开始作答：' + q.type + q.number + ' · ' + truncate(q.stem, 36));
 
@@ -1176,6 +1338,10 @@
       }
       var ai = await callChat(s, q);
       var rawAnswer = stripThink(ai.answer);
+      if (opts && opts.auto && !state.auto.running) {
+        log('自动作答已停止，放弃本次结果');
+        return;
+      }
       var now = readQuestion();
       if (!now || now.key !== q.key) {
         log('题目已切换，放弃应用本次答案', 'err');
@@ -1187,33 +1353,43 @@
       if (!applied.ok) throw new Error(applied.message);
       log('已作答：' + applied.label, 'ok');
 
-      if (state.auto.autoNext) {
-        setTimeout(function () { goNext(); }, 600);
+      if (state.auto.running && opts && opts.auto) {
+        setTimeout(function () { goNext(true); }, 600);
       }
     } catch (err) {
       state.lastError = err && err.message ? err.message : String(err);
       updateHeaderStatus();
       log('错误：' + state.lastError, 'err');
+      if (opts && opts.auto && state.auto.running) stopAuto('自动作答出错，已停止');
     } finally {
       state.busy = false;
       setBusyUI(false);
       renderAnswer();
+      updateAutoHint();
       updateHeaderStatus();
     }
   }
 
-  function goNext() {
+  function goNext(fromAuto) {
     if (nextWaiting) return;
     var btn = findNextButton();
-    if (!btn) { log('未找到可点击的“下一题”（可能已是最后一题）'); return; }
-    if (isDisabled(btn)) { log('“下一题”不可用，可能已是最后一题'); return; }
+    if (!btn || isDisabled(btn)) {
+      if (fromAuto && state.auto.running) stopAuto('已是最后一题，自动作答已停止');
+      else log('未找到可点击的“下一题”（可能已是最后一题）');
+      return;
+    }
 
     var before = '';
     try { var cq = readQuestion(); before = cq ? cq.key : ''; } catch (e) { before = ''; }
 
     nextWaiting = true;
-    try { btn.click(); } catch (e) { nextWaiting = false; log('点击“下一题”失败：' + e.message, 'err'); return; }
-    log('已点击“下一题”');
+    try { btn.click(); } catch (e) {
+      nextWaiting = false;
+      log('点击“下一题”失败：' + e.message, 'err');
+      if (fromAuto && state.auto.running) stopAuto('自动作答已停止');
+      return;
+    }
+    log(fromAuto ? '自动作答：已点击“下一题”' : '已点击“下一题”');
 
     var started = Date.now();
     var timer = setInterval(function () {
@@ -1225,7 +1401,8 @@
       } else if (Date.now() - started > 8000) {
         clearInterval(timer);
         nextWaiting = false;
-        log('题目未变化，可能已是最后一题或“下一题”未生效');
+        if (fromAuto && state.auto.running) stopAuto('下一题未生效（可能已是最后一题），自动作答已停止');
+        else log('题目未变化，可能已是最后一题或“下一题”未生效');
       }
     }, 300);
   }
@@ -1242,14 +1419,30 @@
         renderAnswer();
       }
       renderQuestion(q);
-      if (!state.busy && state.auto.autoAnswer && q.key !== state.auto.lastAttemptKey) {
+      if (state.auto.running && !state.busy && q.key !== state.auto.lastAttemptKey) {
+        if (state.auto.pendingKey !== q.key) {
+          state.auto.pendingKey = q.key;
+          state.auto.readyAt = Date.now() + AUTO_COOLDOWN_MS;
+          saveRuntime();
+          log('检测到题目：' + q.type + q.number + '，' + (AUTO_COOLDOWN_MS / 1000) + ' 秒后自动作答');
+        }
+        if (state.auto.readyAt > Date.now()) {
+          updateAutoHint();
+          return;
+        }
         state.auto.lastAttemptKey = q.key;
+        state.auto.pendingKey = '';
+        state.auto.readyAt = 0;
         saveRuntime();
-        runAnswer(q);
+        updateAutoHint();
+        runAnswer(q, { auto: true });
+      } else if (state.auto.running) {
+        updateAutoHint();
       }
     } else {
       state.currentKey = '';
       renderQuestion(null);
+      if (state.auto.running) updateAutoHint();
     }
   }
 
@@ -1258,6 +1451,7 @@
 
     state.settings = loadSettings();
     state.auto = loadRuntime();
+    state.panel = loadPanelState();
 
     function start() {
       if (state.mounting || document.getElementById('ameqp-ai-root')) return;

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMEQP AI ui fixture</title>
+<style>
+  body { font-family: sans-serif; padding: 20px; height: 1000px; }
+</style>
+</head>
+<body>
+<div id="dummy">题目占位</div>
+<script>
+  localStorage.setItem('ameqp_ai_settings_v1', JSON.stringify({
+    provider: 'custom',
+    baseUrl: 'https://api.test/v1',
+    apiKey: 'test-key',
+    model: 'deepseek-v4.1-flash',
+    reasoningEffort: 'default'
+  }));
+</script>
+<script src="../ameqp-ai-assistant.user.js"></script>
+<script>
+  window.fetch = function (url) {
+    window.__fetchUrl = url;
+    if (String(url).indexOf('/models') >= 0) {
+      return Promise.resolve({
+        status: 200,
+        text: function () {
+          return Promise.resolve(JSON.stringify({
+            data: [{ id: 'deepseek-v4.1-flash' }, { id: 'gpt-test' }, { id: 'deepseek-chat' }]
+          }));
+        }
+      });
+    }
+    return Promise.resolve({
+      status: 200,
+      text: function () {
+        return Promise.resolve(JSON.stringify({ choices: [{ message: { content: '{"answer":"A","explain":"ok"}' } }] }));
+      }
+    });
+  };
+
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var host = document.getElementById('ameqp-ai-root');
+      var root = host && host.shadowRoot;
+      var out = [];
+      function report(name, cond) { out.push((cond ? 'PASS' : 'FAIL') + ' ' + name); }
+
+      var panel = root.querySelector('.panel');
+      var header = root.querySelector('.hdr');
+      var btnMin = root.querySelector('.icon-btn');
+      report('panel is small (<= 320px)', panel.getBoundingClientRect().width <= 320);
+
+      btnMin.click();
+      report('minimize collapses panel', panel.classList.contains('collapsed'));
+      report('collapsed panel is compact', panel.getBoundingClientRect().width < 160);
+      btnMin.click();
+      report('restore expands panel', !panel.classList.contains('collapsed'));
+
+      var r0 = host.getBoundingClientRect();
+      function ptr(type, x, y) {
+        header.dispatchEvent(new PointerEvent(type, {
+          bubbles: true, cancelable: true, pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: y
+        }));
+      }
+      ptr('pointerdown', r0.left + 30, r0.top + 10);
+      ptr('pointermove', r0.left - 50, r0.top + 40);
+      ptr('pointerup', r0.left - 50, r0.top + 40);
+      var r1 = host.getBoundingClientRect();
+      report('drag moves panel',
+        Math.abs((r1.left - r0.left) + 80) <= 2 && Math.abs((r1.top - r0.top) - 30) <= 2);
+
+      root.getElementById('btnModels').click();
+      setTimeout(function () {
+        var sel = root.getElementById('setModel');
+        var vals = Array.prototype.map.call(sel.options, function (o) { return o.value; });
+        report('pull models populates select',
+          vals.indexOf('gpt-test') >= 0 && vals.indexOf('deepseek-chat') >= 0 && vals.indexOf('__custom__') >= 0);
+        report('current model stays selected', sel.value === 'deepseek-v4.1-flash');
+
+        sel.value = 'gpt-test';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        var saved = JSON.parse(localStorage.getItem('ameqp_ai_settings_v1') || '{}');
+        report('selecting model saves it', saved.model === 'gpt-test');
+
+        var rs = root.getElementById('setReasoning');
+        rs.value = 'high';
+        rs.dispatchEvent(new Event('change', { bubbles: true }));
+        saved = JSON.parse(localStorage.getItem('ameqp_ai_settings_v1') || '{}');
+        report('reasoning level saves', saved.reasoningEffort === 'high');
+        report('max_tokens field is hidden', !root.getElementById('setMaxTokens'));
+
+        var pre = document.createElement('pre');
+        pre.id = 'results';
+        pre.textContent = out.join('\n');
+        document.body.appendChild(pre);
+        document.title = out.join(' | ');
+      }, 600);
+    }, 600);
+  });
+</script>
+</body>
+</html>

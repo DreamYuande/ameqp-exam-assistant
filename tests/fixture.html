@@ -8,8 +8,7 @@
   #hdr { background: #0a6cff; color: #fff; padding: 10px; }
   #qtype { font-weight: bold; display: inline-block; margin-right: 10px; }
   #stem { display: block; margin-bottom: 8px; }
-  .opt { margin: 4px 0; }
-  #nav { margin-top: 20px; }
+  #opts div { margin: 4px 0; }
 </style>
 </head>
 <body>
@@ -33,7 +32,7 @@
 <div id="nav">
   <a href="#" id="prev">上一题</a>
   <a href="#" id="submit">交卷</a>
-  <a href="#" id="next" onclick="window.__nextClicked=(window.__nextClicked||0)+1; return false;">下一题</a>
+  <a href="#" id="next">下一题</a>
 </div>
 
 <script>
@@ -43,8 +42,7 @@
     baseUrl: 'https://api.test/v1',
     apiKey: 'test-key',
     model: 'test-model',
-    maxTokens: 512,
-    temperature: 0.2
+    reasoningEffort: 'medium'
   }));
 </script>
 <script src="../ameqp-ai-assistant.user.js"></script>
@@ -67,6 +65,8 @@
     return Promise.resolve(reply('{"answer":"D","explain":"测试解析"}'));
   };
 
+  window.__qIndex = 1;
+
   function setQuestion(type, stem, options) {
     document.getElementById('qtype').textContent = type;
     document.getElementById('stem').textContent = stem;
@@ -79,6 +79,15 @@
     });
     document.querySelectorAll('input[name="ans"]').forEach(function (r) { r.checked = false; });
   }
+
+  document.getElementById('next').onclick = function () {
+    window.__nextClicked = (window.__nextClicked || 0) + 1;
+    if (window.__qIndex === 1) {
+      window.__qIndex = 2;
+      setQuestion('单选题2、', '第二题题干？', ['甲', '乙', '丙', '丁']);
+    }
+    return false;
+  };
 
   window.addEventListener('load', function () {
     setTimeout(function () {
@@ -97,25 +106,35 @@
         report('answer shown as D', root.getElementById('ansMain').textContent === 'D');
         report('explain shown', root.getElementById('ansExplain').textContent.indexOf('测试解析') >= 0);
         report('request url is chat/completions', window.__lastReq && window.__lastReq.url === 'https://api.test/v1/chat/completions');
+        report('request sends reasoning_effort', window.__lastReq && window.__lastReq.body && window.__lastReq.body.reasoning_effort === 'medium');
+        report('request max_tokens is 8192', window.__lastReq && window.__lastReq.body && window.__lastReq.body.max_tokens === 8192);
 
         root.getElementById('btnNext').click();
         setTimeout(function () {
-          report('next button clicked', window.__nextClicked === 1);
+          report('manual next clicked', window.__nextClicked === 1);
+          report('manual next switches preview to Q2', root.getElementById('qStem').textContent.indexOf('第二题') >= 0);
+          report('auto button is start style', root.getElementById('btnAuto').textContent.indexOf('自动作答') >= 0 && root.getElementById('btnAuto').textContent.indexOf('停止') < 0);
 
-          setQuestion('单选题2、', '第二题题干？', ['甲', '乙', '丙', '丁']);
-          root.getElementById('tgAuto').click();
+          root.getElementById('btnAuto').click();
+          report('auto button becomes stop', root.getElementById('btnAuto').textContent.indexOf('停止') >= 0);
+          report('no auto answer immediately', document.querySelector('input[name="ans"][value="A"]').checked === false);
+
           setTimeout(function () {
-            report('auto answer selects A', document.querySelector('input[name="ans"][value="A"]').checked === true);
-            report('auto answer shown as A', root.getElementById('ansMain').textContent === 'A');
-            report('fetch called twice', window.__fetchCalls === 2);
+            report('3s cooldown blocks early answer', document.querySelector('input[name="ans"][value="A"]').checked === false);
+            setTimeout(function () {
+              report('auto answer selects A after cooldown', document.querySelector('input[name="ans"][value="A"]').checked === true);
+              report('auto answer shown as A', root.getElementById('ansMain').textContent === 'A');
+              report('fetch called twice', window.__fetchCalls === 2);
+              report('auto mode clicks next after answering', window.__nextClicked === 2);
 
-            var pre = document.createElement('pre');
-            pre.id = 'results';
-            pre.textContent = out.join('\n');
-            document.body.appendChild(pre);
-            document.title = out.join(' | ');
-          }, 1200);
-        }, 300);
+              var pre = document.createElement('pre');
+              pre.id = 'results';
+              pre.textContent = out.join('\n');
+              document.body.appendChild(pre);
+              document.title = out.join(' | ');
+            }, 2700);
+          }, 1500);
+        }, 700);
       }, 800);
     }, 600);
   });
