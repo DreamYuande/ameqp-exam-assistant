@@ -5,6 +5,8 @@
 // @description  只拦截 switchEvent 上报，不拦截任何事件监听，保留 ExamKeepAlive 保活
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Info.aspx*
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Enter.aspx*
+// @match        http://192.168.180.153/AMEQP/Webroot/lib/Lib_Online_Test_Info.aspx*
+// @match        http://192.168.180.153/AMEQP/Webroot/lib/Lib_Online_Test_Enter.aspx*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
