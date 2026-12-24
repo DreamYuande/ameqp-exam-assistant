@@ -1,6 +1,7 @@
 # AMEQP 防切屏屏蔽（保留保活）
 
 AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本，版本 **v2.0.0**，MIT License。
+仓库另含独立的 AI 作答助手用户脚本 `ameqp-ai-assistant.user.js`（v1.0.0），见下文。
 
 ## 功能
 
@@ -15,6 +16,10 @@ AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本
 | 文件 | 说明 |
 | --- | --- |
 | `ameqp-anti-switch.user.js` | Tampermonkey 用户脚本（v2.0.0） |
+| `ameqp-ai-assistant.user.js` | 独立的 AI 作答用户脚本（v1.0.0）：读题、调用大模型作答、下一题、自动作答 |
+| `tests/ai-assistant.test.js` | AI 作答脚本的纯逻辑单元测试（Node 内置测试运行器） |
+| `tests/fixture.html` | 模拟考试页，用于无头浏览器验证 UI、作答与切题 |
+| `tests/fixture-types.html` | 模拟多选题、判断题（正确/错误）、解答题（iframe 富文本编辑器）的集成验证 |
 | `LICENSE` | MIT License |
 | `README.md` | 本说明 |
 
@@ -28,6 +33,57 @@ AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本
 也可以直接打开脚本的 raw 地址，由 Tampermonkey 接管安装：
 
 <https://raw.githubusercontent.com/DreamYuande/ameqp-exam-assistant/main/ameqp-anti-switch.user.js>
+
+## AI 作答助手（独立脚本）
+
+`ameqp-ai-assistant.user.js` 是独立的新脚本，不依赖防切屏脚本，也不修改防切屏脚本的任何逻辑。它只读取考试页当前显示的一道题，调用 DeepSeek 或任意 OpenAI 兼容接口作答，并把答案填回页面。
+
+### 功能
+
+- **读题**：从页面可见文本解析题型、题号、题干与选项（如 `单选题1、`、`A.奇正`…`D.任势`），兼容题干多行和 “A B C D” 选项字母行。
+- **AI 作答**：调用 `POST {接口地址}/chat/completions`，支持 DeepSeek 官方和自定义 OpenAI 兼容接口；要求模型返回 `{"answer":"...","explain":"..."}` JSON，带文本兜底解析。
+- **题型支持**：单选、多选（点击对应 radio / checkbox）、判断（“正确 / 错误” 选项或 A/B 选项）；填空、简答、解答题、论述（写入页面可见的输入框 / textarea，多个空用 `|||` 分隔；解答题的 iframe 富文本编辑器也会写入）。
+- **实测题型适配**：当前平台题号与题型并非一一对应，例如导航格 T11 是 `多选题1、`、T21 是 `判断题35、`、T22 是 `解答题36、`。解析以页面里的题型文字为准，而不是按导航格数字推断：T11 题干与 A/B/C/D 选项在同一行且无空格时仍会拆出选项；T21 的 `正确 / 错误` 作为选项并支持模型回答“对 / 错 / 正确 / 错误 / A / B”；T22 的 `解答题` 会被识别为问答并写入 iframe 中的可编辑区域。
+- **面板 UI**：页面右上角悬浮卡片，`作答 / 日志 / 设置` 三个页签：
+  - 作答页：当前题面预览、AI 答案与解析、`作答` 按钮、`下一题` 按钮、`自动作答` 开关、`答完自动下一题` 开关；
+  - 日志页：记录作答、点击下一题、接口错误等事件；
+  - 设置页：提供商（DeepSeek / 自定义 OpenAI 兼容）、接口地址、API Key（可切换显示）、模型名称、`测试接口`、`拉取模型`、max_tokens、temperature、`保存配置`。
+- **自动模式与续跑**：自动作答状态保存在 `sessionStorage`，下一题导致整页刷新后仍会继续；每 500ms 检查题目并读题。最后一题不会自动交卷，交卷始终需要手动。
+- **配置存储**：优先使用 Tampermonkey 的 `GM_getValue` / `GM_setValue`，不可用时回退 `localStorage`；跨域请求使用 `GM_xmlhttpRequest`（`@connect *`），不依赖页面 XHR。
+
+### 使用
+
+1. 浏览器安装 Tampermonkey，按上面安装步骤新建脚本，把 `ameqp-ai-assistant.user.js` 全部内容粘贴保存并启用；也可以打开它的 raw 地址安装：
+
+   <https://raw.githubusercontent.com/DreamYuande/ameqp-exam-assistant/main/ameqp-ai-assistant.user.js>
+
+2. 刷新或重新进入考试页，右上角出现 “AMEQP AI 助手” 面板（`—` 按钮可收起）。
+3. 切到 `设置`：选择 DeepSeek 官方或自定义接口，填接口地址、API Key、模型名称，点 `测试接口` / `拉取模型` 确认可用后 `保存配置`。
+4. 切回 `作答`：点 `作答` 只做当前题；`下一题` 会点击考试页自身的 “下一题” 按钮（当前题号未变化时 8 秒后提示）；打开 `自动作答` 后，题目切换会自动读题并作答；打开 `答完自动下一题` 时作答成功后自动点下一题。
+
+### 测试
+
+```bash
+node --test tests/ai-assistant.test.js
+```
+
+需要 Node.js 18+，无第三方依赖。测试覆盖：题面解析（单选、多选、多行题干、行内选项）、AI 返回解析（JSON / 代码块 / 数组 / 文本兜底）、答案到选项下标的映射（字母、带文本字母、判断题对错、无选项兜底）、prompt 构造、`<think>` 清理。
+
+另可用无头浏览器验证真实 DOM 与 UI：
+
+```bash
+chrome --headless=new --disable-gpu --allow-file-access-from-files \
+  --virtual-time-budget=8000 --dump-dom tests/fixture.html
+```
+
+`tests/fixture.html` 会模拟一道单选题，检查面板挂载、题面预览、手动作答选 D、请求 URL、点击下一题、自动作答选 A 等结果，输出在页面 `<pre id="results">`。把命令里的 `fixture.html` 换成 `fixture-types.html`，会依次验证：多选题选中 AC、请求里带选项文本、判断题选中“正确”、解答题写入 iframe 编辑器。
+
+### 限制与注意
+
+- 当前读题只解析页面可见文本：图片题、听力音频题、以图片形式给出的特殊题型无法识别，需要手动处理；解答题的 iframe 编辑器只有在与主页面同源时才能写入，跨域 iframe 无法访问。
+- AI 答案不保证正确，请自行核对；脚本不会自动 `交卷`。
+- 若页面结构或题型文案变化（例如不使用 `单选题1、` / `A.xxx` 文本格式），读题可能失效，需要调整 `QUESTION_RE` / `OPTION_RE`。
+- 使用本脚本请遵守所在学校与考试平台规定，使用后果由使用者自行承担。
 
 ## 工作原理
 
@@ -49,6 +105,7 @@ AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本
 
 - **v1.0.0（已废弃）**：直接拦截切屏事件的监听注册与事件传播，会影响页面自身的 `visibilitychange` 保活回调，切回标签页后可能显示登录会话已过期。
 - **v2.0.0**：改为只拦截 `switchEvent` 上报，不碰事件监听，保活保持正常。
+- **AI 作答助手 v1.0.0**：新增独立的 `ameqp-ai-assistant.user.js`（读题、AI 作答、下一题、自动作答、设置与日志面板）。
 
 ## 免责声明
 

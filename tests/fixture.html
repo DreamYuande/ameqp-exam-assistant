@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMEQP AI fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  #hdr { background: #0a6cff; color: #fff; padding: 10px; }
+  #qtype { font-weight: bold; display: inline-block; margin-right: 10px; }
+  #stem { display: block; margin-bottom: 8px; }
+  .opt { margin: 4px 0; }
+  #nav { margin-top: 20px; }
+</style>
+</head>
+<body>
+<div id="hdr">2026-2027学年第一学期军事理论期末考试模拟</div>
+<div id="qbox">
+  <span id="qtype">单选题1、</span>
+  <label id="stem">（ ）就是运用军事力量,因势施谋,借势成事,最终达到高效益地取胜目的。</label>
+  <div id="opts">
+    <div>A.奇正</div>
+    <div>B.致人</div>
+    <div>C.虚实</div>
+    <div>D.任势</div>
+  </div>
+  <div id="choices">
+    <label><input type="radio" name="ans" value="A"> A</label>
+    <label><input type="radio" name="ans" value="B"> B</label>
+    <label><input type="radio" name="ans" value="C"> C</label>
+    <label><input type="radio" name="ans" value="D"> D</label>
+  </div>
+</div>
+<div id="nav">
+  <a href="#" id="prev">上一题</a>
+  <a href="#" id="submit">交卷</a>
+  <a href="#" id="next" onclick="window.__nextClicked=(window.__nextClicked||0)+1; return false;">下一题</a>
+</div>
+
+<script>
+  // 预先放入设置，避免点击“作答”时提示未配置。
+  localStorage.setItem('ameqp_ai_settings_v1', JSON.stringify({
+    provider: 'custom',
+    baseUrl: 'https://api.test/v1',
+    apiKey: 'test-key',
+    model: 'test-model',
+    maxTokens: 512,
+    temperature: 0.2
+  }));
+</script>
+<script src="../ameqp-ai-assistant.user.js"></script>
+<script>
+  function reply(content) {
+    return {
+      status: 200,
+      text: function () {
+        return Promise.resolve(JSON.stringify({ choices: [{ message: { content: content } }] }));
+      }
+    };
+  }
+
+  window.fetch = function (url, opts) {
+    window.__fetchCalls = (window.__fetchCalls || 0) + 1;
+    window.__lastReq = { url: url, body: opts && opts.body ? JSON.parse(opts.body) : null };
+    var body = opts && opts.body ? JSON.parse(opts.body) : {};
+    var user = body.messages ? body.messages[1].content : '';
+    if (user.indexOf('第二题') >= 0) return Promise.resolve(reply('{"answer":"A","explain":"第二题解析"}'));
+    return Promise.resolve(reply('{"answer":"D","explain":"测试解析"}'));
+  };
+
+  function setQuestion(type, stem, options) {
+    document.getElementById('qtype').textContent = type;
+    document.getElementById('stem').textContent = stem;
+    var box = document.getElementById('opts');
+    box.innerHTML = '';
+    options.forEach(function (t, i) {
+      var d = document.createElement('div');
+      d.textContent = String.fromCharCode(65 + i) + '.' + t;
+      box.appendChild(d);
+    });
+    document.querySelectorAll('input[name="ans"]').forEach(function (r) { r.checked = false; });
+  }
+
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var host = document.getElementById('ameqp-ai-root');
+      var root = host && host.shadowRoot;
+      var out = [];
+      function report(name, cond) { out.push((cond ? 'PASS' : 'FAIL') + ' ' + name); }
+
+      report('host mounted', !!host);
+      var qStem = root && root.getElementById('qStem');
+      report('question preview', !!qStem && qStem.textContent.indexOf('运用军事力量') >= 0);
+
+      root.getElementById('btnAnswer').click();
+      setTimeout(function () {
+        report('manual answer selects D', document.querySelector('input[name="ans"][value="D"]').checked === true);
+        report('answer shown as D', root.getElementById('ansMain').textContent === 'D');
+        report('explain shown', root.getElementById('ansExplain').textContent.indexOf('测试解析') >= 0);
+        report('request url is chat/completions', window.__lastReq && window.__lastReq.url === 'https://api.test/v1/chat/completions');
+
+        root.getElementById('btnNext').click();
+        setTimeout(function () {
+          report('next button clicked', window.__nextClicked === 1);
+
+          setQuestion('单选题2、', '第二题题干？', ['甲', '乙', '丙', '丁']);
+          root.getElementById('tgAuto').click();
+          setTimeout(function () {
+            report('auto answer selects A', document.querySelector('input[name="ans"][value="A"]').checked === true);
+            report('auto answer shown as A', root.getElementById('ansMain').textContent === 'A');
+            report('fetch called twice', window.__fetchCalls === 2);
+
+            var pre = document.createElement('pre');
+            pre.id = 'results';
+            pre.textContent = out.join('\n');
+            document.body.appendChild(pre);
+            document.title = out.join(' | ');
+          }, 1200);
+        }, 300);
+      }, 800);
+    }, 600);
+  });
+</script>
+</body>
+</html>

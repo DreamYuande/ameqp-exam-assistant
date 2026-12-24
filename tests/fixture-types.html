@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMEQP AI types fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  #hdr { background: #0a6cff; color: #fff; padding: 10px; }
+  #qtype { font-weight: bold; display: inline-block; margin-right: 10px; }
+  #stem { margin-bottom: 8px; }
+  #opts div { margin: 4px 0; }
+  label { margin-right: 12px; }
+  #editor { width: 620px; max-width: 90%; height: 140px; border: 1px solid #cbd5e1; }
+  #nav { margin-top: 20px; }
+  #nav a { margin-right: 20px; }
+</style>
+</head>
+<body>
+<div id="hdr">模拟考试页 · 题型测试（多选题 / 判断题 / 解答题）</div>
+<div id="qbox">
+  <span id="qtype"></span>
+  <div id="stem"></div>
+  <div id="opts"></div>
+  <div id="choices"></div>
+  <div id="mine" style="display:none">我的答案：
+    <iframe id="editor"></iframe>
+  </div>
+</div>
+<div id="nav">
+  <a href="#" id="prev">上一题</a>
+  <a href="#" id="submit">交卷</a>
+  <a href="#" id="next">下一题</a>
+</div>
+
+<script>
+  localStorage.setItem('ameqp_ai_settings_v1', JSON.stringify({
+    provider: 'custom',
+    baseUrl: 'https://api.test/v1',
+    apiKey: 'test-key',
+    model: 'test-model',
+    maxTokens: 512,
+    temperature: 0.2
+  }));
+</script>
+<script src="../ameqp-ai-assistant.user.js"></script>
+<script>
+  window.fetch = function (url, opts) {
+    var body = opts && opts.body ? JSON.parse(opts.body) : {};
+    var user = body.messages ? body.messages[1].content : '';
+    window.__lastUserMsg = user;
+    var content;
+    if (user.indexOf('智能化战争') >= 0) content = '{"answer":"AC","explain":"多选解析"}';
+    else if (user.indexOf('后勤建设') >= 0) content = '{"answer":"对","explain":"判断解析"}';
+    else content = '{"answer":"信息化战争具有信息主导、体系对抗、精确打击等特征。","explain":"解答解析"}';
+    return Promise.resolve({
+      status: 200,
+      text: function () {
+        return Promise.resolve(JSON.stringify({ choices: [{ message: { content: content } }] }));
+      }
+    });
+  };
+
+  function showMulti() {
+    document.getElementById('mine').style.display = 'none';
+    document.getElementById('qtype').textContent = '多选题1、';
+    document.getElementById('stem').textContent =
+      '智能化战争的演变动因包括（ ）。A.新一轮科技革命是推动智能化战争演变的物质基础B.大国战略竞争是推动智能化战争演变的关键因素C.军事理论创新是推动智能化战争演变的思想先导D.近几场局部战争是智能化战争演变的检验平台';
+    document.getElementById('opts').innerHTML = '';
+    document.getElementById('choices').innerHTML =
+      '<label><input type="checkbox" name="ans" value="A"> A</label>' +
+      '<label><input type="checkbox" name="ans" value="B"> B</label>' +
+      '<label><input type="checkbox" name="ans" value="C"> C</label>' +
+      '<label><input type="checkbox" name="ans" value="D"> D</label>';
+  }
+
+  function showJudge() {
+    document.getElementById('mine').style.display = 'none';
+    document.getElementById('qtype').textContent = '判断题35、';
+    document.getElementById('stem').textContent = '后勤建设是军民融合发展的重点，也是衡量军民融合发展水平的重要标志。';
+    document.getElementById('opts').innerHTML = '<div>正确</div><div>错误</div>';
+    document.getElementById('choices').innerHTML =
+      '<label><input type="radio" name="ans" value="正确"> 正确</label>' +
+      '<label><input type="radio" name="ans" value="错误"> 错误</label>';
+  }
+
+  function showEssay() {
+    document.getElementById('qtype').textContent = '解答题36、';
+    document.getElementById('stem').textContent = '信息化战争的主要特征是什么？';
+    document.getElementById('opts').innerHTML = '';
+    document.getElementById('choices').innerHTML = '';
+    var editor = document.getElementById('editor');
+    editor.srcdoc = '<!doctype html><html><body contenteditable="true" style="margin:8px;font-family:sans-serif;min-height:100px"></body></html>';
+    document.getElementById('mine').style.display = 'block';
+  }
+
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var host = document.getElementById('ameqp-ai-root');
+      var root = host && host.shadowRoot;
+      var out = [];
+      function report(name, cond) { out.push((cond ? 'PASS' : 'FAIL') + ' ' + name); }
+      function finish() {
+        var pre = document.createElement('pre');
+        pre.id = 'results';
+        pre.textContent = out.join('\n');
+        document.body.appendChild(pre);
+        document.title = out.join(' | ');
+      }
+
+      showMulti();
+      setTimeout(function () {
+        report('T11 preview shows 多选题', root.getElementById('qType').textContent.indexOf('多选题') >= 0);
+        root.getElementById('btnAnswer').click();
+        setTimeout(function () {
+          var checked = Array.prototype.map.call(
+            document.querySelectorAll('input[name="ans"]:checked'),
+            function (i) { return i.value; }
+          ).join('');
+          report('T11 multi selects AC', checked === 'AC');
+          report('T11 request includes option A text', window.__lastUserMsg.indexOf('A. 新一轮科技革命') >= 0);
+          report('T11 answer shown AC', root.getElementById('ansMain').textContent === 'AC');
+
+          showJudge();
+          setTimeout(function () {
+            report('T21 preview shows 判断题', root.getElementById('qType').textContent.indexOf('判断题') >= 0);
+            root.getElementById('qStem').textContent.indexOf('正确') >= 0;
+            root.getElementById('btnAnswer').click();
+            setTimeout(function () {
+              var checked = document.querySelector('input[name="ans"]:checked');
+              report('T21 judge selects 正确', !!checked && checked.value === '正确');
+              report('T21 answer shown 对', root.getElementById('ansMain').textContent === '对');
+
+              showEssay();
+              setTimeout(function () {
+                report('T22 preview shows 解答题', root.getElementById('qType').textContent.indexOf('解答题') >= 0);
+                root.getElementById('btnAnswer').click();
+                setTimeout(function () {
+                  var ed = document.getElementById('editor');
+                  var txt = ed.contentDocument && ed.contentDocument.body ? ed.contentDocument.body.textContent : '';
+                  report('T22 essay fills iframe editor', txt.indexOf('信息主导') >= 0);
+                  report('T22 answer shown text', root.getElementById('ansMain').textContent.indexOf('信息主导') >= 0);
+                  finish();
+                }, 900);
+              }, 300);
+            }, 800);
+          }, 300);
+        }, 800);
+      }, 300);
+    }, 700);
+  });
+</script>
+</body>
+</html>
