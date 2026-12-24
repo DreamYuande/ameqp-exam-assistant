@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMEQP AI 作答助手
 // @namespace    local.ameqp.ai
-// @version      1.1.0
+// @version      1.2.0
 // @description  读取当前题目并调用 DeepSeek / OpenAI 兼容接口作答，支持手动作答、下一题与自动作答
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Info.aspx*
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Enter.aspx*
@@ -18,11 +18,10 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
   var STORE_KEY = 'ameqp_ai_settings_v1';
   var RUNTIME_KEY = 'ameqp_ai_runtime_v1';
   var PANEL_KEY = 'ameqp_ai_panel_v1';
-  var AUTO_COOLDOWN_MS = 3000;
   var FIXED_MAX_TOKENS = 8192;
   var FIXED_TEMPERATURE = 0.2;
   var REASONING_LEVELS = ['default', 'low', 'medium', 'high'];
@@ -32,7 +31,8 @@
     baseUrl: 'https://api.deepseek.com/v1',
     apiKey: '',
     model: 'deepseek-chat',
-    reasoningEffort: 'default'
+    reasoningEffort: 'default',
+    cooldownSeconds: 3
   };
 
   // 自定义接口默认值参考常见中转配置，可在设置里随意修改。
@@ -323,7 +323,18 @@
     s.reasoningEffort = REASONING_LEVELS.indexOf(String(s.reasoningEffort || 'default')) >= 0
       ? String(s.reasoningEffort || 'default')
       : 'default';
+    var cd = parseInt(s.cooldownSeconds, 10);
+    s.cooldownSeconds = isNaN(cd) ? 3 : Math.max(0, Math.min(120, cd));
     return s;
+  }
+
+  function getCooldownSeconds() {
+    var n = parseInt(state.settings && state.settings.cooldownSeconds, 10);
+    return isNaN(n) ? 3 : Math.max(0, Math.min(120, n));
+  }
+
+  function getCooldownMs() {
+    return getCooldownSeconds() * 1000;
   }
 
   function loadRuntime() {
@@ -727,59 +738,71 @@
 
   function css() {
     return `
-:host { all: initial; }
+:host { all: initial; font: 12px/1.55 -apple-system,BlinkMacSystemFont,"Microsoft YaHei",sans-serif; color: #263249; }
 * { box-sizing: border-box; }
-.panel { width: 300px; max-width: calc(100vw - 16px); background: #fff; border-radius: 12px; box-shadow: 0 8px 28px rgba(15,23,42,.22), 0 0 0 1px rgba(15,23,42,.06); color: #1f2937; font: 12px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; overflow: hidden; }
-.panel.collapsed { width: auto; }
-.panel.collapsed .title, .panel.collapsed .tabs, .panel.collapsed .statusbar, .panel.collapsed .body { display: none; }
-.panel.collapsed .hdr { padding: 6px 8px; gap: 6px; }
-.hdr { display: flex; align-items: center; gap: 6px; padding: 9px 10px 5px; cursor: move; user-select: none; touch-action: none; }
-.logo { width: 22px; height: 22px; border-radius: 7px; background: #1f2937; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; flex: none; }
-.title { font-weight: 650; font-size: 12.5px; color: #111827; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ver { font-weight: 500; font-size: 10px; color: #6b7280; background: #f3f4f6; border-radius: 5px; padding: 0 4px; margin-left: 3px; }
-.icon-btn { border: 0; background: #f3f4f6; color: #374151; width: 22px; height: 22px; border-radius: 7px; cursor: pointer; font-size: 13px; line-height: 1; flex: none; }
-.icon-btn:hover { background: #e5e7eb; }
-.statusbar { display: flex; align-items: center; gap: 5px; padding: 0 11px 6px; font-size: 11px; color: #6b7280; }
+.panel { display: flex; flex-direction: column; width: 244px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); background: #fff; border: 1px solid #dce2ee; border-radius: 13px; box-shadow: 0 5px 24px #25365424; overflow: hidden; }
+.panel.collapsed .statusbar, .panel.collapsed .tabs, .panel.collapsed .body, .panel.collapsed footer { display: none; }
+.hdr { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; background: #f3f5ff; cursor: move; touch-action: none; user-select: none; }
+.head-text { min-width: 0; }
+.title { font-size: 13.5px; font-weight: 700; line-height: 1.35; color: #263249; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ver { display: block; font-size: 10.5px; color: #6a7588; line-height: 1.4; }
+.icon-btn { border: 0; background: transparent; color: #263249; padding: 1px 7px; border-radius: 7px; cursor: pointer; font-size: 19px; line-height: 1; flex: none; }
+.icon-btn:hover { background: #e8ecf8; }
+.statusbar { display: flex; flex-shrink: 0; align-items: center; gap: 5px; padding: 6px 12px 0; font-size: 11px; color: #6a7588; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; flex: none; }
-.dot.ok { background: #10b981; } .dot.busy { background: #3b82f6; } .dot.error { background: #ef4444; }
-.tabs { display: flex; gap: 3px; margin: 0 8px 7px; padding: 3px; background: #f3f4f6; border-radius: 8px; }
-.tab { flex: 1; border: 0; background: transparent; padding: 4px 0; border-radius: 6px; cursor: pointer; font: inherit; color: #6b7280; }
-.tab.active { background: #fff; color: #111827; font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
-.body { padding: 0 8px 8px; max-height: calc(100vh - 140px); overflow-y: auto; }
+.dot.ok { background: #10b981; } .dot.busy { background: #5965da; } .dot.error { background: #d92d20; }
+.tabs { position: relative; display: grid; grid-template-columns: 1fr 1fr 1fr; flex-shrink: 0; margin: 6px 10px 0; padding: 3px; border-radius: 9px; background: #eef1f7; }
+.tab { position: relative; z-index: 1; border: 0; background: transparent; padding: 5px 0; border-radius: 6px; cursor: pointer; font: inherit; font-size: 12px; color: #6a7588; }
+.tab.active { color: #4e59c5; font-weight: 700; }
+.tab-thumb { position: absolute; left: 3px; top: 3px; bottom: 3px; width: calc((100% - 6px) / 3); background: #fff; border-radius: 6px; box-shadow: 0 1px 4px #26324918; transition: transform .18s ease; }
+.tabs[data-tab="logs"] .tab-thumb { transform: translateX(100%); }
+.tabs[data-tab="settings"] .tab-thumb { transform: translateX(200%); }
+.body { min-height: 0; padding: 8px 10px 6px; overflow-y: auto; overscroll-behavior: contain; }
+.body::-webkit-scrollbar, .logbox::-webkit-scrollbar { width: 6px; height: 6px; }
+.body::-webkit-scrollbar-track, .logbox::-webkit-scrollbar-track { background: transparent; }
+.body::-webkit-scrollbar-thumb, .logbox::-webkit-scrollbar-thumb { background: #cdd3e2; border-radius: 6px; }
+.body:hover::-webkit-scrollbar-thumb, .body:focus-within::-webkit-scrollbar-thumb, .logbox:hover::-webkit-scrollbar-thumb { background: #a6afc5; }
+.body::-webkit-scrollbar-button, .logbox::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+@supports not selector(::-webkit-scrollbar) { .body, .logbox { scrollbar-width: thin; scrollbar-color: #cdd3e2 transparent; } .body:hover, .body:focus-within, .logbox:hover { scrollbar-color: #a6afc5 transparent; } }
 .pane[hidden] { display: none; }
-.card { border: 1px solid #eef0f3; border-radius: 9px; padding: 7px 9px; margin-bottom: 6px; background: #fff; }
-.cap { font-size: 10.5px; color: #9ca3af; font-weight: 500; margin-bottom: 2px; display: flex; justify-content: space-between; gap: 6px; }
-#qStem { font-size: 12px; color: #1f2937; white-space: pre-wrap; word-break: break-word; max-height: 68px; overflow-y: auto; }
-.answer-card { background: #f0f7ff; border-color: #dbeafe; }
-#ansMain { font-size: 15px; font-weight: 700; color: #1d4ed8; white-space: pre-wrap; word-break: break-word; max-height: 60px; overflow-y: auto; }
-#ansExplain { font-size: 11px; color: #64748b; margin-top: 2px; white-space: pre-wrap; word-break: break-word; max-height: 48px; overflow-y: auto; }
-.btn-row { display: flex; gap: 6px; margin: 7px 0 6px; }
-.btn { flex: 1; border: 1px solid #e5e7eb; background: #fff; color: #374151; border-radius: 8px; padding: 7px 8px; font: inherit; font-weight: 600; cursor: pointer; }
-.btn:hover { background: #f9fafb; }
-.btn.primary { flex: 1.3; background: #2563eb; border-color: #2563eb; color: #fff; }
-.btn.primary:hover { background: #1d4ed8; }
+.card { margin-bottom: 8px; padding: 0; border: 0; background: transparent; }
+.cap { display: flex; justify-content: space-between; gap: 6px; margin-bottom: 3px; font-size: 11px; font-weight: 500; color: #6a7588; }
+#qStem { font-size: 12px; color: #263249; white-space: pre-wrap; word-break: break-word; max-height: 84px; overflow-y: auto; }
+.answer-card { padding: 6px 8px; background: #f5f6ff; border: 1px solid #e3e7fa; border-radius: 8px; }
+#ansMain { font-size: 14px; font-weight: 700; color: #4e59c5; white-space: pre-wrap; word-break: break-word; max-height: 64px; overflow-y: auto; }
+#ansExplain { margin-top: 2px; font-size: 11px; color: #6a7588; white-space: pre-wrap; word-break: break-word; max-height: 48px; overflow-y: auto; }
+.btn-row { display: flex; gap: 7px; margin: 8px 0 6px; }
+.btn { flex: 1; border: 0; border-radius: 7px; padding: 6px 10px; font: inherit; font-weight: 500; cursor: pointer; background: #eef1f7; color: #263249; }
+.btn:hover { background: #e5e9f5; }
+.btn.primary { flex: 1.3; background: #5965da; color: #fff; }
+.btn.primary:hover { background: #4d59c9; }
 .btn.auto { width: 100%; margin-bottom: 5px; }
-.btn.auto.running { background: #fee2e2; border-color: #fca5a5; color: #b91c1c; }
-.btn:disabled { opacity: .55; cursor: not-allowed; }
-.hint { font-size: 10px; color: #9ca3af; margin-top: 2px; }
-#autoHint { font-size: 10.5px; color: #6b7280; margin: 1px 2px 7px; min-height: 14px; }
+.btn.auto.running { background: #fff1f0; color: #c62828; }
+.btn.auto.running:hover { background: #ffe4e1; }
+.btn:disabled { opacity: .5; cursor: default; }
+#autoHint { margin: 1px 2px 6px; font-size: 10.5px; color: #6a7588; min-height: 14px; }
+.hint { margin-top: 2px; font-size: 10.5px; color: #6a7588; }
 .field { margin-bottom: 7px; }
 .field > label.cap { display: block; margin-bottom: 3px; }
-.field input[type=text], .field input[type=password], .field input[type=number], .field select { width: 100%; border: 1px solid #e5e7eb; border-radius: 7px; padding: 5px 7px; font: inherit; color: #111827; background: #fff; outline: none; }
-.field input:focus, .field select:focus { border-color: #93c5fd; box-shadow: 0 0 0 2px rgba(59,130,246,.12); }
+.field input[type=text], .field input[type=password], .field input[type=number], .field select { display: block; width: 100%; font: inherit; padding: 5px 7px; border: 1px solid #dce2ee; border-radius: 6px; color: #263249; background: #fff; outline: none; }
+.field input:focus, .field select:focus { border-color: #5965da; box-shadow: 0 0 0 2px rgba(89,101,218,.15); }
 .row2 { display: flex; gap: 6px; align-items: center; }
 .row2 > * { flex: 1; min-width: 0; }
 .row2 > .key-eye, .row2 > .linkbtn { flex: none; }
-.key-eye { display: flex; align-items: center; gap: 3px; font-size: 11px; color: #2563eb; white-space: nowrap; cursor: pointer; }
-.linkbtn { border: 1px solid #e5e7eb; background: #fff; color: #374151; border-radius: 7px; padding: 5px 8px; font: inherit; cursor: pointer; white-space: nowrap; }
-.linkbtn:hover { background: #f9fafb; }
-.linkbtn:disabled { opacity: .55; cursor: not-allowed; }
-.test-status { font-size: 11px; color: #6b7280; margin-top: 4px; min-height: 16px; }
-.test-status.ok { color: #059669; } .test-status.err { color: #dc2626; } .test-status.busy { color: #2563eb; }
-.logbox { height: 150px; overflow-y: auto; background: #0f172a; color: #cbd5e1; border-radius: 8px; padding: 6px 8px; font: 10.5px/1.5 ui-monospace,Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
+.key-eye { display: flex; align-items: center; gap: 3px; font-size: 11px; color: #5965da; white-space: nowrap; cursor: pointer; }
+.linkbtn { border: 0; background: #eef1f7; color: #263249; border-radius: 7px; padding: 5px 8px; font: inherit; cursor: pointer; white-space: nowrap; }
+.linkbtn:hover { background: #e5e9f5; }
+.linkbtn:disabled { opacity: .5; cursor: default; }
+.test-status { margin-top: 4px; min-height: 16px; font-size: 11px; color: #6a7588; }
+.test-status.ok { color: #15803d; } .test-status.err { color: #d92d20; } .test-status.busy { color: #5965da; }
+.logbox { height: 150px; overflow-y: auto; background: #f7f8fc; border: 1px solid #eef0f6; color: #334155; border-radius: 8px; padding: 6px 8px; font: 10.5px/1.5 ui-monospace,Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
 .logline { margin-bottom: 1px; }
-.logline.err { color: #fca5a5; } .logline.ok { color: #86efac; }
-.muted { color: #9ca3af; font-size: 11px; }
+.logline.err { color: #c62828; } .logline.ok { color: #15803d; }
+.muted { color: #6a7588; font-size: 11px; }
+footer { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-top: 1px solid #edf0f5; color: #6a7588; font-size: 11px; }
+footer a { display: inline-flex; align-items: center; gap: 4px; color: #5965da; text-decoration: none; min-height: 28px; }
+footer a:hover { text-decoration: underline; }
+footer svg { fill: currentColor; flex-shrink: 0; }
 [hidden] { display: none !important; }
 `;
   }
@@ -829,19 +852,22 @@
     var panel = el('div', { class: 'panel' + (pos.minimized ? ' collapsed' : '') });
 
     // 头部
-    var btnMin = el('button', { class: 'icon-btn', title: pos.minimized ? '展开' : '最小化', text: '—' });
+    var btnMin = el('button', { class: 'icon-btn', id: 'fold', title: pos.minimized ? '展开' : '最小化', text: '−' });
     var statusDot = el('span', { class: 'dot' });
     var statusText = el('span', { id: 'statusText', text: '未配置 API' });
     var header = el('div', { class: 'hdr' }, [
-      el('div', { class: 'logo', text: 'A' }),
-      el('div', { class: 'title' }, ['AMEQP AI 助手', el('span', { class: 'ver', text: 'v' + VERSION })]),
+      el('div', { class: 'head-text' }, [
+        el('div', { class: 'title', text: 'AMEQP AI 助手' }),
+        el('span', { class: 'ver', text: 'v' + VERSION })
+      ]),
       btnMin
     ]);
     var statusbar = el('div', { class: 'statusbar' }, [statusDot, statusText]);
 
     // 标签页
     var tabDefs = [['answer', '作答'], ['logs', '日志'], ['settings', '设置']];
-    var tabBar = el('div', { class: 'tabs' });
+    var tabBar = el('div', { class: 'tabs', 'data-tab': 'answer' });
+    tabBar.appendChild(el('span', { class: 'tab-thumb', 'aria-hidden': 'true' }));
     var tabBtns = {};
     tabDefs.forEach(function (d, i) {
       var b = el('button', { class: 'tab' + (i === 0 ? ' active' : ''), 'data-tab': d[0], text: d[1] });
@@ -898,6 +924,7 @@
       el('option', { value: 'medium', text: '中 (medium)' }),
       el('option', { value: 'high', text: '高 (high)' })
     ]);
+    var cooldownInput = el('input', { type: 'number', id: 'setCooldown', min: '0', max: '120', step: '1', inputmode: 'numeric' });
     var btnTest = el('button', { class: 'linkbtn', id: 'btnTest', text: '测试接口' });
     var btnModels = el('button', { class: 'linkbtn', id: 'btnModels', text: '拉取模型' });
     var testStatus = el('div', { class: 'test-status', id: 'testStatus', text: '未检测' });
@@ -929,17 +956,34 @@
         reasoningSel
       ]),
       el('div', { class: 'field' }, [
+        el('label', { class: 'cap', text: '每题暂停（秒）' }),
+        cooldownInput,
+        el('div', { class: 'hint', text: '默认 3；填 0 关闭暂停' })
+      ]),
+      el('div', { class: 'field' }, [
         btnTest,
         testStatus
       ]),
       btnSave
     ]);
 
+    var GH_ICON = '<svg aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 16 16"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>';
+    var footer = el('footer', {}, [
+      el('span', { text: '© 2026 DreamYuande' }),
+      el('a', {
+        href: 'https://github.com/DreamYuande/ameqp-exam-assistant',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        title: '在新标签页打开 GitHub 项目主页',
+        html: GH_ICON + '<span>GitHub</span>'
+      })
+    ]);
     var body = el('div', { class: 'body' }, [answerPane, logsPane, settingsPane]);
     panel.appendChild(header);
     panel.appendChild(statusbar);
     panel.appendChild(tabBar);
     panel.appendChild(body);
+    panel.appendChild(footer);
     root.appendChild(panel);
     document.body.appendChild(host);
 
@@ -968,6 +1012,7 @@
     ui.modelSelect = modelSelect;
     ui.modelCustom = modelCustom;
     ui.reasoning = reasoningSel;
+    ui.cooldown = cooldownInput;
     ui.testStatus = testStatus;
     ui.btnTest = btnTest;
     ui.btnModels = btnModels;
@@ -1036,6 +1081,7 @@
       var tab = btn.getAttribute('data-tab');
       Object.keys(ui.panes).forEach(function (k) { ui.panes[k].hidden = k !== tab; });
       Object.keys(ui.tabBtns).forEach(function (k) { ui.tabBtns[k].classList.toggle('active', k === tab); });
+      ui.tabBar.setAttribute('data-tab', tab);
     });
 
     ui.btnAnswer.addEventListener('click', function () {
@@ -1067,6 +1113,14 @@
     ui.baseUrl.addEventListener('change', applyFormToSettings);
     ui.apiKey.addEventListener('change', applyFormToSettings);
     ui.reasoning.addEventListener('change', applyFormToSettings);
+    ui.cooldown.addEventListener('change', function () {
+      applyFormToSettings();
+      if (state.auto.running && state.auto.pendingKey) {
+        state.auto.readyAt = Date.now() + getCooldownMs();
+        saveRuntime();
+      }
+      updateAutoHint();
+    });
     ui.modelSelect.addEventListener('change', function () {
       var custom = ui.modelSelect.value === '__custom__';
       ui.modelCustom.hidden = !custom;
@@ -1099,6 +1153,7 @@
     ui.apiKey.value = s.apiKey;
     renderModelSelect(s.model);
     ui.reasoning.value = s.reasoningEffort || 'default';
+    ui.cooldown.value = String(s.cooldownSeconds);
   }
 
   function getSelectedModel() {
@@ -1145,7 +1200,8 @@
       baseUrl: ui.baseUrl.value,
       apiKey: ui.apiKey.value,
       model: getSelectedModel(),
-      reasoningEffort: ui.reasoning.value
+      reasoningEffort: ui.reasoning.value,
+      cooldownSeconds: ui.cooldown.value
     });
   }
 
@@ -1159,7 +1215,10 @@
     if (!ui.autoHint) return;
     var running = !!(state.auto && state.auto.running);
     if (!running) {
-      ui.autoHint.textContent = '开启后每题等待 3 秒自动作答并进入下一题；最后一题不自动交卷。';
+      var secs = getCooldownSeconds();
+      ui.autoHint.textContent = secs > 0
+        ? '开启后每题等待 ' + secs + ' 秒自动作答并进入下一题；最后一题不自动交卷。'
+        : '暂停已关闭，开启后立即自动作答并进入下一题；最后一题不自动交卷。';
       return;
     }
     if (state.busy) { ui.autoHint.textContent = 'AI 思考中…'; return; }
@@ -1203,7 +1262,10 @@
     state.auto.readyAt = 0;
     saveRuntime();
     updateAutoButton();
-    log('已开启自动作答：每题等待 ' + (AUTO_COOLDOWN_MS / 1000) + ' 秒后作答并进入下一题');
+    var secs = getCooldownSeconds();
+    log(secs > 0
+      ? '已开启自动作答：每题等待 ' + secs + ' 秒后作答并进入下一题'
+      : '已开启自动作答：暂停已关闭，立即作答并进入下一题');
     tick();
   }
 
@@ -1420,11 +1482,12 @@
       }
       renderQuestion(q);
       if (state.auto.running && !state.busy && q.key !== state.auto.lastAttemptKey) {
+        var cooldownMs = getCooldownMs();
         if (state.auto.pendingKey !== q.key) {
           state.auto.pendingKey = q.key;
-          state.auto.readyAt = Date.now() + AUTO_COOLDOWN_MS;
+          state.auto.readyAt = cooldownMs > 0 ? Date.now() + cooldownMs : 0;
           saveRuntime();
-          log('检测到题目：' + q.type + q.number + '，' + (AUTO_COOLDOWN_MS / 1000) + ' 秒后自动作答');
+          if (cooldownMs > 0) log('检测到题目：' + q.type + q.number + '，' + (cooldownMs / 1000) + ' 秒后自动作答');
         }
         if (state.auto.readyAt > Date.now()) {
           updateAutoHint();
@@ -1459,13 +1522,13 @@
       try {
         buildUI();
         setInterval(tick, 500);
+        state.mounting = false;
         tick();
         log('AMEQP AI 助手 v' + VERSION + ' 已启动', 'ok');
       } catch (err) {
         state.mounting = false;
         throw err;
       }
-      state.mounting = false;
     }
 
     if (document.readyState === 'loading') {
