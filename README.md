@@ -1,6 +1,6 @@
 # AMEQP 考试助手（防切屏 + AI 作答）
 
-AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本，版本 **v2.0.0**，MIT License。
+AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本，版本 **v2.1.0**，MIT License。
 
 `ameqp-ai-assistant.user.js` 单个脚本同时包含两部分：
 
@@ -42,7 +42,7 @@ AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本
 
 | 文件 | 说明 |
 | --- | --- |
-| `ameqp-ai-assistant.user.js` | 合并版 Tampermonkey 用户脚本（v2.0.0）：防切屏 + AI 作答 |
+| `ameqp-ai-assistant.user.js` | 合并版 Tampermonkey 用户脚本（v2.1.0）：防切屏 + AI 作答 |
 | `tests/ai-assistant.test.js` | 纯逻辑单元测试（Node 内置测试运行器） |
 | `tests/fixture.html` | 无头浏览器验证：面板、作答、停留后自动下一题等 |
 | `tests/fixture-types.html` | 多选题、判断题（正确/错误）、解答题（iframe 编辑器）集成验证 |
@@ -108,7 +108,7 @@ chrome --headless=new --disable-gpu --allow-file-access-from-files \
 
 ## 版本说明
 
-- **v2.0.0（合并版）**：将原 `ameqp-anti-switch.user.js` 的防切屏逻辑（`switchEvent` 的 XHR/fetch 拦截、keepalive 放行）合并进 AI 作答脚本，并移除独立防切屏文件；切屏状态改为面板头部状态栏内的“已屏蔽切屏限制 / 无切屏限制”，不修改原页面显示；API 未配置时提示“配置 API”；自动作答的停留改为“作答完成后停留”，支持固定秒数、填 0 关闭、随机区间，随机停留值会显示在提示和日志；题目预览移到自动作答按钮下方；面板 UI 参考 `njxzc-handbook-2026-exam-helper` 风格（244px、淡紫标题栏、圆角主按钮、滑动页签、页脚版权与 GitHub 图标）。
+- **v2.1.0（合并版）**：将原 `ameqp-anti-switch.user.js` 的防切屏逻辑（`switchEvent` 的 XHR/fetch 拦截、keepalive 放行）合并进 AI 作答脚本，并移除独立防切屏文件；切屏状态改为面板头部状态栏内的“已屏蔽切屏限制 / 无切屏限制”，不修改原页面显示；API 未配置时提示“配置 API”；自动作答的停留改为“作答完成后停留”，支持固定秒数、填 0 关闭、随机区间，随机停留值会显示在提示和日志；题目预览移到自动作答按钮下方；面板 UI 参考 `njxzc-handbook-2026-exam-helper` 风格（244px、淡紫标题栏、圆角主按钮、滑动页签、页脚版权与 GitHub 图标）。
 - 历史：原防切屏脚本 v1.0.0（已废弃，直接拦截事件监听导致保活失效）→ v2.0.0（只拦 switchEvent 上报，保留保活）；AI 作答助手 v1.0.0（读题、AI 作答、下一题、自动作答面板）→ v1.1.0（合并自动开关、模型拉取下拉、思考等级、固定 max_tokens 8192）→ v1.2.0（暂停秒数移入设置、面板 UI 参考改造）。
 
 ## License

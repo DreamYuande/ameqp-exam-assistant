@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AMEQP 考试助手（防切屏 + AI 作答）
 // @namespace    local.ameqp.ai
-// @version      2.0.0
+// @version      2.1.0
 // @description  拦截 switchEvent 上报保留保活；读取当前题目并调用 DeepSeek / OpenAI 兼容接口作答，支持手动作答、下一题与自动作答
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Info.aspx*
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Enter.aspx*
@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.0.0';
+  var VERSION = '2.1.0';
   var STORE_KEY = 'ameqp_ai_settings_v1';
   var RUNTIME_KEY = 'ameqp_ai_runtime_v1';
   var PANEL_KEY = 'ameqp_ai_panel_v1';
