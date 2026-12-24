@@ -1,120 +1,115 @@
-# AMEQP 防切屏屏蔽（保留保活）
+# AMEQP 考试助手（防切屏 + AI 作答）
 
 AMEQP 全通教学质量监测平台在线考试页的 Tampermonkey 用户脚本，版本 **v2.0.0**，MIT License。
-仓库另含独立的 AI 作答助手用户脚本 `ameqp-ai-assistant.user.js`（v1.2.0），见下文。
+
+`ameqp-ai-assistant.user.js` 单个脚本同时包含两部分：
+
+- **防切屏**：拦截 `AiMarkHandler.ashx?type=switchEvent` 的 XHR / fetch 上报，保留 `ExamKeepAlive` 保活。
+- **AI 作答**：读题、调用 DeepSeek / OpenAI 兼容接口作答，支持作答、下一题、自动作答、设置与日志面板。
+
+原独立的 `ameqp-anti-switch.user.js` 已合并进本脚本并从仓库移除。安装本脚本后无需再安装旧防切屏脚本；如 Tampermonkey 里还留着旧脚本，建议删除，避免重复的面板/状态提示。
 
 ## 功能
 
-- 只拦截 `AiMarkHandler.ashx?type=switchEvent` 的 XHR / fetch 上报，服务器切屏计数不会增加。
-- 不拦截 `visibilitychange`、`blur`、`fullscreenchange` 等任何事件监听，不修改 `EventTarget.prototype.addEventListener`。
-- `ExamTaskHandler.ashx?type=keepalive` 保活请求原样放行，切回标签页时页面自身的 `ExamKeepAlive` 回调正常触发，不会出现“登录状态提醒/掉线”。
-- 切屏上报被丢弃后，`online_exam_guard.js` 收不到 `exceeded` 成功回调，因此不会触发切屏超限自动交卷。
-- 纯防切屏脚本：不修改、不提交考试答案，不含题目提取、自动答题或 AI 搜题功能。
+### 防切屏（原 `ameqp-anti-switch.user.js` 合并而来）
+
+- 只在页面层（`unsafeWindow`）包装 `XMLHttpRequest.prototype.open/send` 与 `window.fetch`，丢弃 `AiMarkHandler.ashx?type=switchEvent` 上报，服务器切屏计数不会增加。
+- 其余请求（包括 `ExamTaskHandler.ashx?type=keepalive`）一律原样放行；不拦截 `visibilitychange`、`blur`、`fullscreenchange` 等任何事件监听，切回标签页保活正常。
+- 切屏上报被丢弃后，`online_exam_guard.js` 收不到 `exceeded` 成功回调，不会触发切屏超限自动交卷；fetch 路径返回 `exceeded:false` 的伪造成功响应。
+- URL 识别解析 `pathname` + `type` 参数（大小写不敏感，兼容相对路径/参数顺序）；解析失败时退回正则。
+- 不修改原页面界面、不注入右下角徽标；是否检测到切屏限制直接显示在插件面板头部的状态栏里：检测到 `online_exam_guard` 或拦截到切屏上报时显示绿色“已屏蔽切屏限制”，否则显示灰色“无切屏限制”。
+- 纯防切屏部分不修改、不提交考试答案。
+
+### AI 作答
+
+- **读题**：从页面可见文本解析题型、题号、题干与选项，兼容题干多行、“A B C D” 选项字母行、题干与选项挤在同一行。
+- **实测题型适配**：当前平台题号与题型并非一一对应——T11 是 `多选题1、`、T21 是 `判断题35、`、T22 是 `解答题36、`。解析以页面里的题型文字为准，不按导航格数字推断：T11 无空格行内选项能拆出 A/B/C/D；T21 的 `正确 / 错误` 识别为选项并支持模型回答“对 / 错 / 正确 / 错误 / A / B”；T22 的 `解答题` 识别为问答，并向 iframe 内的富文本编辑器写入答案（同源 iframe、`contenteditable` / `designMode`）。
+- **AI 作答**：调用 `POST {接口地址}/chat/completions`，支持 DeepSeek 官方和自定义 OpenAI 兼容接口；要求模型返回 `{"answer":"...","explain":"..."}` JSON，带“答案：X”文本兜底解析。
+- **题型填答**：单选、多选、判断（点击对应 radio / checkbox）；填空、简答、解答题、论述（写入可见输入框 / textarea，多个空用 `|||` 分隔）。
+- **面板 UI**：页面右上角悬浮的小型卡片（宽 244px），视觉风格参考同作者的 [njxzc-handbook-2026-exam-helper](https://github.com/DreamYuande/njxzc-handbook-2026-exam-helper)（淡紫标题栏、浅色描边卡片、圆角主按钮、页签白色滑块、细滚动条、页脚版权与 GitHub 图标链接）。标题栏可拖动，`−` 按钮折叠为只保留标题栏；位置和折叠状态存在 `sessionStorage`。`作答 / 日志 / 设置` 三个页签：
+  - 作答页：AI 答案与解析、`作答` 按钮、`下一题` 按钮、`自动作答` 按钮（下面是当前题目预览和自动状态提示）；
+  - 日志页：记录作答、点击下一题、接口错误、每题停留时长等事件（浅色日志框）；
+  - 设置页：提供商（DeepSeek / 自定义 OpenAI 兼容）、接口地址、API Key（可切换显示）、模型下拉框（`拉取模型` 后从 `/models` 结果选择，也可选“手动输入模型…”）、思考等级（默认不传 / low / medium / high → 请求参数 `reasoning_effort`）、`作答后停留（秒）`、`随机停留时间`（勾选后出现最小值 ~ 最大值）、`测试接口`、`保存配置`。
+- **自动模式**：`自动作答` 按钮合并了“自动答题 + 答完自动下一题”：
+  - 开启后，题目切换时**立即**读题并调用 AI 作答；
+  - **作答完成后**按设置的停留时间等待，再点击“下一题”，按钮同时变为红色的 `■ 停止自动作答`；
+  - 停留时间：默认 **3 秒**，可改为其他整数或 **0 关闭停留**（作答后立即进入下一题，仅保留约 300ms 的点击过渡）；开启“随机停留时间”后，每题在最小 ~ 最大秒之间随机取整数，实际值会显示在提示/日志里（如“作答完成，随机停留 5 秒后进入下一题”）；
+  - 点击停止、手动 `作答` 或手动 `下一题` 会退出自动模式；最后一题不会自动交卷，交卷始终需要手动；
+  - 自动状态（是否开启）存在 `sessionStorage`，下一题导致整页刷新后仍会继续；每 500ms 检查题目并读题。
+- **固定模型参数**：`max_tokens` 固定为 `8192`（留足思考/输出空间），`temperature` 固定为 `0.2`，`stream` 固定 `false`，不在界面显示；`reasoning_effort` 仅在思考等级非“默认”时发送。
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `ameqp-anti-switch.user.js` | Tampermonkey 用户脚本（v2.0.0） |
-| `ameqp-ai-assistant.user.js` | 独立的 AI 作答用户脚本（v1.2.0）：读题、调用大模型作答、下一题、自动作答 |
-| `tests/ai-assistant.test.js` | AI 作答脚本的纯逻辑单元测试（Node 内置测试运行器） |
-| `tests/fixture.html` | 模拟考试页，用于无头浏览器验证 UI、作答与切题 |
-| `tests/fixture-types.html` | 模拟多选题、判断题（正确/错误）、解答题（iframe 富文本编辑器）的集成验证 |
-| `tests/fixture-ui.html` | 验证面板尺寸、最小化、拖动、拉取模型后下拉选择、思考等级保存 |
+| `ameqp-ai-assistant.user.js` | 合并版 Tampermonkey 用户脚本（v2.0.0）：防切屏 + AI 作答 |
+| `tests/ai-assistant.test.js` | 纯逻辑单元测试（Node 内置测试运行器） |
+| `tests/fixture.html` | 无头浏览器验证：面板、作答、停留后自动下一题等 |
+| `tests/fixture-types.html` | 多选题、判断题（正确/错误）、解答题（iframe 编辑器）集成验证 |
+| `tests/fixture-ui.html` | 面板尺寸、折叠、拖动、页脚、模型下拉、思考等级、停留/随机设置 |
+| `tests/fixture-random.html` | 随机停留：作答后立即作答、显示随机值、停留结束才下一题 |
+| `tests/fixture-block.html` | 防切屏：XHR / fetch 的 switchEvent 拦截、keepalive 放行、面板内切屏状态 |
 | `licenses/octicons-LICENSE` | 页脚 GitHub 图标使用的 Primer Octicons MIT 许可 |
 | `LICENSE` | MIT License |
 | `README.md` | 本说明 |
 
 ## 安装
 
-1. 浏览器安装 Tampermonkey 扩展。
-2. 打开 Tampermonkey 管理面板 →「添加新脚本」，删除模板。
-3. 粘贴 `ameqp-anti-switch.user.js` 的全部内容，按 `Ctrl+S` 保存并启用。
-4. 刷新或重新进入考试页面即可生效。
-
-也可以直接打开脚本的 raw 地址，由 Tampermonkey 接管安装：
-
-<https://raw.githubusercontent.com/DreamYuande/ameqp-exam-assistant/main/ameqp-anti-switch.user.js>
-
-## AI 作答助手（独立脚本）
-
-`ameqp-ai-assistant.user.js` 是独立的新脚本，不依赖防切屏脚本，也不修改防切屏脚本的任何逻辑。它只读取考试页当前显示的一道题，调用 DeepSeek 或任意 OpenAI 兼容接口作答，并把答案填回页面。
-
-### 功能
-
-- **读题**：从页面可见文本解析题型、题号、题干与选项（如 `单选题1、`、`A.奇正`…`D.任势`），兼容题干多行和 “A B C D” 选项字母行。
-- **AI 作答**：调用 `POST {接口地址}/chat/completions`，支持 DeepSeek 官方和自定义 OpenAI 兼容接口；要求模型返回 `{"answer":"...","explain":"..."}` JSON，带文本兜底解析。
-- **题型支持**：单选、多选（点击对应 radio / checkbox）、判断（“正确 / 错误” 选项或 A/B 选项）；填空、简答、解答题、论述（写入页面可见的输入框 / textarea，多个空用 `|||` 分隔；解答题的 iframe 富文本编辑器也会写入）。
-- **实测题型适配**：当前平台题号与题型并非一一对应，例如导航格 T11 是 `多选题1、`、T21 是 `判断题35、`、T22 是 `解答题36、`。解析以页面里的题型文字为准，而不是按导航格数字推断：T11 题干与 A/B/C/D 选项在同一行且无空格时仍会拆出选项；T21 的 `正确 / 错误` 作为选项并支持模型回答“对 / 错 / 正确 / 错误 / A / B”；T22 的 `解答题` 会被识别为问答并写入 iframe 中的可编辑区域。
-- **面板 UI**：页面右上角悬浮的小型卡片（宽 244px），浅色描边卡片、淡紫标题栏、圆角主按钮与页脚版权/GitHub 链接的视觉风格参考了同作者的 [njxzc-handbook-2026-exam-helper](https://github.com/DreamYuande/njxzc-handbook-2026-exam-helper)。标题栏可拖动，`−` 按钮折叠为只保留标题栏，位置和折叠状态保存在 `sessionStorage`；`作答 / 日志 / 设置` 三个页签（带滑动白色选中块）：
-  - 作答页：当前题面预览、AI 答案与解析、`作答` 按钮、`下一题` 按钮、一个 `自动作答` 按钮；
-  - 日志页：记录作答、点击下一题、接口错误等事件；
--  - 设置页：提供商（DeepSeek / 自定义 OpenAI 兼容）、接口地址、API Key（可切换显示）、模型下拉框（`拉取模型` 后从 `/models` 结果选择，也可选“手动输入模型…”）、思考等级（默认不传 / low / medium / high，对应请求参数 `reasoning_effort`）、`每题暂停（秒）`（默认 3，填 0 关闭暂停，范围 0–120）、`测试接口`、`保存配置`。
-- **自动模式与续跑**：`自动作答` 按钮合并了两个开关——开启后每道题先等待设置里的暂停秒数（默认 3 秒；0 为关闭），再读题、调用 AI 作答，作答成功后自动点击“下一题”，按钮同时变为红色的 `■ 停止自动作答`。点击停止、手动 `作答` 或 `下一题` 会退出自动模式。自动状态保存在 `sessionStorage`（`running/pendingKey/readyAt`），下一题导致整页刷新后仍会继续冷却并作答；每 500ms 检查题目并读题。最后一题不会自动交卷，交卷始终需要手动。
-- **固定模型参数**：`max_tokens` 固定为 `8192`（留足思考/输出空间），`temperature` 固定为 `0.2`，不在界面显示；`reasoning_effort` 仅在思考等级非“默认”时随请求发送。
-- **配置存储**：优先使用 Tampermonkey 的 `GM_getValue` / `GM_setValue`，不可用时回退 `localStorage`；跨域请求使用 `GM_xmlhttpRequest`（`@connect *`），不依赖页面 XHR。
-
-### 使用
-
-1. 浏览器安装 Tampermonkey，按上面安装步骤新建脚本，把 `ameqp-ai-assistant.user.js` 全部内容粘贴保存并启用；也可以打开它的 raw 地址安装：
+1. 浏览器安装 Tampermonkey。
+2. 打开 Tampermonkey 管理面板 →「添加新脚本」，删除模板，粘贴 `ameqp-ai-assistant.user.js` 的全部内容，`Ctrl+S` 保存并启用；也可以直接打开 raw 地址由 Tampermonkey 接管安装：
 
    <https://raw.githubusercontent.com/DreamYuande/ameqp-exam-assistant/main/ameqp-ai-assistant.user.js>
 
-2. 刷新或重新进入考试页，右上角出现 “AMEQP AI 助手” 面板；拖动标题栏可以移动位置，`−` 可以折叠/展开。
-3. 切到 `设置`：选择 DeepSeek 官方或自定义接口，填接口地址、API Key，点 `拉取模型` 后从 `模型` 下拉框选择模型（如列表里没有可点“手动输入模型…”），按需选择 `思考等级`、`每题暂停（秒）`（填 0 关闭暂停），点 `测试接口` 确认可用后 `保存配置`。
-4. 切回 `作答`：点 `作答` 只做当前题；`下一题` 会点击考试页自身的 “下一题” 按钮（当前题号未变化时 8 秒后提示）；点 `自动作答` 按钮后按设置的暂停秒数冷却后自动作答并进入下一题，按钮变为 `■ 停止自动作答`，再点一次即停止。
+   脚本的 `@name` 已改为 **AMEQP 考试助手（防切屏 + AI 作答）**。如果之前装过 `ameqp-anti-switch.user.js` 或旧版“AMEQP AI 作答助手”，请删除旧脚本后再启用本脚本。
+3. 刷新或重新进入考试页，右上角出现 “AMEQP AI 助手” 面板。面板头部状态栏左侧显示 API 状态：未配置时显示琥珀色“配置 API”（点击可切到设置页），已配置显示“已就绪”，请求中显示“思考中…”，失败显示“请求失败”；右侧显示切屏状态：检测到切屏限制时为绿色“已屏蔽切屏限制”，否则为灰色“无切屏限制”。
 
-### 测试
+## 使用
+
+1. 拖动标题栏可以移动面板位置，`−` 可以折叠/展开。
+2. 切到 `设置`：选择 DeepSeek 官方或自定义接口，填接口地址、API Key，点 `拉取模型` 后从 `模型` 下拉框选择模型（如列表里没有可点“手动输入模型…”），按需选择 `思考等级`，设置 `作答后停留（秒）`（默认 3，填 0 关闭），需要随机停留时勾选并填最小/最大秒数，点 `测试接口` 确认可用后 `保存配置`。
+3. 切回 `作答`：点 `作答` 只做当前题；`下一题` 会点击考试页自身的 “下一题” 按钮（当前题号未变化时 8 秒后提示）；点 `自动作答` 后在题目切换时立即作答，作答完成后按停留设置等待再自动下一题，按钮变为 `■ 停止自动作答`，再点一次即停止。
+4. 防切屏部分在页面加载时自动生效，无需额外操作；服务器切屏计数不会因切屏上报增加，但请大家遵守考试纪律。
+
+## 测试
 
 ```bash
 node --test tests/ai-assistant.test.js
 ```
 
-需要 Node.js 18+，无第三方依赖。测试覆盖：题面解析（单选、多选、多行题干、行内选项）、AI 返回解析（JSON / 代码块 / 数组 / 文本兜底）、答案到选项下标的映射（字母、带文本字母、判断题对错、无选项兜底）、prompt 构造、`<think>` 清理。
+需要 Node.js 18+，无第三方依赖。测试覆盖：题面解析（单选、多选、多行题干、行内选项、正确/错误、解答题）、AI 返回解析、答案到选项下标的映射、prompt 构造、`<think>` 清理、`isSwitchReport` 对 switchEvent/keepalive 的识别。
 
-另可用无头浏览器验证真实 DOM 与 UI：
+浏览器层验证（Chrome 无头模式，示例）：
 
 ```bash
 chrome --headless=new --disable-gpu --allow-file-access-from-files \
-  --virtual-time-budget=8000 --dump-dom tests/fixture.html
+  --virtual-time-budget=16000 --dump-dom tests/fixture.html
 ```
 
-`tests/fixture.html` 会模拟一道单选题，检查面板挂载、题面预览、手动作答选 D、请求 URL/参数（`reasoning_effort`、`max_tokens: 8192`）、手动下一题、自动按钮变停止、3 秒冷却内不应答、冷却后自动作答选 A 并自动点击下一题等结果，输出在页面 `<pre id="results">`。把命令里的 `fixture.html` 换成 `fixture-types.html`，会依次验证：多选题选中 AC、请求里带选项文本、判断题选中“正确”、解答题写入 iframe 编辑器。换成 `fixture-ui.html` 会验证：面板宽度 ≤320px、折叠后只保留标题栏、拖动、页脚链接、拉取模型后填充下拉框、切换模型/思考等级/暂停秒数保存、暂停填 0 可关闭。
+- `tests/fixture.html`：面板挂载、题面预览、手动作答、请求参数（`reasoning_effort`、`max_tokens: 8192`）、自动按钮变停止、作答后 3 秒停留内不点下一题、停留结束自动点下一题。
+- `tests/fixture-types.html`：多选题选 AC、请求带选项文本、判断题选“正确”、解答题写入 iframe 编辑器。
+- `tests/fixture-ui.html`：面板宽度 ≤320px、折叠后只保留标题栏、拖动、页脚链接、模型下拉填充与保存、思考等级保存、停留填 0 关闭、随机停留开关与范围保存。
+- `tests/fixture-random.html`：随机停留开启且最小=最大=2 秒时，作答立即完成、提示/日志显示“随机停留 2 秒”、停留内不点下一题、停留结束才点下一题。
+- `tests/fixture-block.html`：初始无切屏限制显示“无切屏限制”、未注入页面徽标、XHR/fetch 的 switchEvent 被拦并返回伪造成功响应、拦截后变为“已屏蔽切屏限制”、fetch 大小写兼容、keepalive 放行。
 
-### 限制与注意
+把命令里的 `fixture.html` 换成其他 fixture 文件名即可运行对应验证；结果输出在页面 `<pre id="results">`。
+
+## 限制与注意
 
 - 当前读题只解析页面可见文本：图片题、听力音频题、以图片形式给出的特殊题型无法识别，需要手动处理；解答题的 iframe 编辑器只有在与主页面同源时才能写入，跨域 iframe 无法访问。
 - AI 答案不保证正确，请自行核对；脚本不会自动 `交卷`。
 - 若页面结构或题型文案变化（例如不使用 `单选题1、` / `A.xxx` 文本格式），读题可能失效，需要调整 `QUESTION_RE` / `OPTION_RE`。
+- 防切屏只拦截 `AiMarkHandler.ashx` 的 `switchEvent` 上报，不覆盖平台未来可能新增的其他上报方式。
 - 使用本脚本请遵守所在学校与考试平台规定，使用后果由使用者自行承担。
 
-## 工作原理
+## 界面参考与许可
 
-考试页加载的 `online_exam_guard.js` 会监听 `visibilitychange`、`window blur` 和 `fullscreenchange`，发生切屏时向服务器 POST：
-
-```text
-../lib_ashx/AiMarkHandler.ashx?type=switchEvent&traSN=...&kind=...
-```
-
-服务器累加切屏次数（本场限制 3 次），返回 `exceeded: true` 后 guard 调用 `MarkSaveTruth` 自动交卷。同时，页面 `lib_online_test_info.js` 中的 `ExamKeepAlive` 每 60 秒请求一次 `ExamTaskHandler.ashx?type=keepalive`，并在标签页重新可见时立即补发一次，用于维持登录会话。
-
-本脚本只在 `XMLHttpRequest.prototype.open/send` 与 `window.fetch` 层拦截 `type=switchEvent` 的请求：
-
-- 切屏事件仍会触发 guard 的本地逻辑，但上报请求被静默丢弃，服务器计数不变；
-- guard 的 AJAX 成功回调不会执行，拿不到 `exceeded`，不会自动交卷；
-- 其余请求（包括 keepalive）完全不拦截，避免 v1 直接屏蔽事件监听导致会话过期的问题。
+- 面板配色、卡片、页签、页脚布局参考同作者的 [njxzc-handbook-2026-exam-helper](https://github.com/DreamYuande/njxzc-handbook-2026-exam-helper)。
+- 页脚 GitHub 图标来自 [Primer Octicons](https://github.com/primer/octicons)，MIT 许可见 [licenses/octicons-LICENSE](licenses/octicons-LICENSE)。
 
 ## 版本说明
 
-- **v1.0.0（已废弃）**：直接拦截切屏事件的监听注册与事件传播，会影响页面自身的 `visibilitychange` 保活回调，切回标签页后可能显示登录会话已过期。
-- **v2.0.0**：改为只拦截 `switchEvent` 上报，不碰事件监听，保活保持正常。
-- **AI 作答助手 v1.0.0**：新增独立的 `ameqp-ai-assistant.user.js`（读题、AI 作答、下一题、自动作答、设置与日志面板）。
-- **AI 作答助手 v1.1.0**：合并自动开关（单选题自动作答 + 答完自动下一题），每题 3 秒冷却，自动按钮变停止；模型改为拉取后下拉选择，新增思考等级；`max_tokens` 固定 8192、`temperature` 固定 0.2 且隐藏；面板缩小到 300px，支持拖动与最小化。
-- **AI 作答助手 v1.2.0**：每题暂停秒数移入设置（默认 3，可修改为 0 关闭）；面板 UI 参考同作者 `njxzc-handbook-2026-exam-helper` 的浅色卡片风格（淡紫标题栏、圆角主按钮、滑动页签、页脚版权与 GitHub 图标链接），宽度 244px。
-
-## 免责声明
-
-本项目仅供学习与技术交流，请遵守所在学校与考试平台的相关规定，使用产生的后果由使用者自行承担。
+- **v2.0.0（合并版）**：将原 `ameqp-anti-switch.user.js` 的防切屏逻辑（`switchEvent` 的 XHR/fetch 拦截、keepalive 放行）合并进 AI 作答脚本，并移除独立防切屏文件；切屏状态改为面板头部状态栏内的“已屏蔽切屏限制 / 无切屏限制”，不修改原页面显示；API 未配置时提示“配置 API”；自动作答的停留改为“作答完成后停留”，支持固定秒数、填 0 关闭、随机区间，随机停留值会显示在提示和日志；题目预览移到自动作答按钮下方；面板 UI 参考 `njxzc-handbook-2026-exam-helper` 风格（244px、淡紫标题栏、圆角主按钮、滑动页签、页脚版权与 GitHub 图标）。
+- 历史：原防切屏脚本 v1.0.0（已废弃，直接拦截事件监听导致保活失效）→ v2.0.0（只拦 switchEvent 上报，保留保活）；AI 作答助手 v1.0.0（读题、AI 作答、下一题、自动作答面板）→ v1.1.0（合并自动开关、模型拉取下拉、思考等级、固定 max_tokens 8192）→ v1.2.0（暂停秒数移入设置、面板 UI 参考改造）。
 
 ## License
 

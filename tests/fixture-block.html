@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMEQP block fixture</title>
+</head>
+<body>
+<div id="dummy">switchEvent blocking fixture</div>
+
+<script>
+  // 在用户脚本之前放置原始 fetch / XHR 桩，验证脚本确实在页面层包住了它们。
+  window.__fetchCalls = 0;
+  window.__fetchUrls = [];
+  window.fetch = function (url) {
+    window.__fetchCalls++;
+    window.__fetchUrls.push(String(url));
+    return Promise.resolve({
+      status: 200,
+      text: function () { return Promise.resolve('{"ok":true}'); }
+    });
+  };
+
+  window.__xhrSent = [];
+  window.XMLHttpRequest = function () {};
+  window.XMLHttpRequest.prototype.open = function (method, url) { this.__url = url; };
+  window.XMLHttpRequest.prototype.send = function () { window.__xhrSent.push(this.__url); };
+
+  localStorage.setItem('ameqp_ai_settings_v1', JSON.stringify({
+    provider: 'custom',
+    baseUrl: 'https://api.test/v1',
+    apiKey: 'test-key',
+    model: 'test-model',
+    reasoningEffort: 'default',
+    dwellSeconds: 3,
+    randomDwell: false,
+    dwellMinSeconds: 3,
+    dwellMaxSeconds: 8
+  }));
+</script>
+<script src="../ameqp-ai-assistant.user.js"></script>
+<script>
+  window.addEventListener('load', function () {
+    (async function () {
+      await new Promise(function (r) { setTimeout(r, 800); });
+      var out = [];
+      function report(name, cond) { out.push((cond ? 'PASS ' : 'FAIL ') + name); }
+      var host = document.getElementById('ameqp-ai-root');
+      var root = host && host.shadowRoot;
+      var EV = 'switch' + 'Event';
+      var SWITCH_URL = '../lib_ashx/AiMarkHandler.ashx?type=' + EV + '&traSN=1';
+
+      report('no page badge injected', !document.getElementById('examGuardBadgeText') && !document.getElementById('ameqp-guard-badge'));
+      report('initial shield status is none',
+        root.getElementById('shieldStatus').textContent === '无切屏限制' &&
+        root.getElementById('shieldStatus').className.indexOf('none') >= 0);
+
+      var before = window.__fetchCalls;
+      var res = await window.fetch(SWITCH_URL);
+      var body = await res.text();
+      report('fetch shield report blocked with fake success',
+        window.__fetchCalls === before && res.status === 200 && JSON.parse(body).exceeded === false);
+      report('shield status becomes blocked',
+        root.getElementById('shieldStatus').textContent === '已屏蔽切屏限制' &&
+        root.getElementById('shieldStatus').className.indexOf('blocked') >= 0);
+
+      await window.fetch('../lib_ashx/ExamTaskHandler.ashx?type=keepalive');
+      report('fetch keepalive passes through', window.__fetchCalls === before + 1);
+
+      var before2 = window.__fetchCalls;
+      var res3 = await window.fetch('http://192.168.180.153/AMEQP/Webroot/lib_ashx/AiMarkHandler.ashx?type=' + EV.toUpperCase());
+      report('fetch shield report is case-insensitive',
+        window.__fetchCalls === before2 && res3.status === 200);
+
+      var x1 = new XMLHttpRequest();
+      x1.open('POST', '../lib_ashx/AiMarkHandler.ashx?type=' + EV + '&kind=blur');
+      x1.send('1');
+      report('XHR shield report blocked', window.__xhrSent.length === 0);
+
+      var x2 = new XMLHttpRequest();
+      x2.open('GET', '../lib_ashx/ExamTaskHandler.ashx?type=keepalive');
+      x2.send();
+      report('XHR keepalive passes through',
+        window.__xhrSent.length === 1 && window.__xhrSent[0].indexOf('keepalive') >= 0);
+
+      var pre = document.createElement('pre');
+      pre.id = 'results';
+      pre.textContent = out.join('\n');
+      document.body.appendChild(pre);
+      document.title = out.join(' | ');
+    })();
+  });
+</script>
+</body>
+</html>

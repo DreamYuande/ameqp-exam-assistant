@@ -117,23 +117,22 @@
 
           root.getElementById('btnAuto').click();
           report('auto button becomes stop', root.getElementById('btnAuto').textContent.indexOf('停止') >= 0);
-          report('no auto answer immediately', document.querySelector('input[name="ans"][value="A"]').checked === false);
 
           setTimeout(function () {
-            report('3s cooldown blocks early answer', document.querySelector('input[name="ans"][value="A"]').checked === false);
+            report('auto answer selects A immediately', document.querySelector('input[name="ans"][value="A"]').checked === true);
+            report('auto answer shown as A', root.getElementById('ansMain').textContent === 'A');
+            report('fetch called twice', window.__fetchCalls === 2);
+            report('dwell blocks next click right after answer', window.__nextClicked === 1);
             setTimeout(function () {
-              report('auto answer selects A after cooldown', document.querySelector('input[name="ans"][value="A"]').checked === true);
-              report('auto answer shown as A', root.getElementById('ansMain').textContent === 'A');
-              report('fetch called twice', window.__fetchCalls === 2);
-              report('auto mode clicks next after answering', window.__nextClicked === 2);
+              report('after 3s dwell auto clicks next', window.__nextClicked === 2);
 
               var pre = document.createElement('pre');
               pre.id = 'results';
               pre.textContent = out.join('\n');
               document.body.appendChild(pre);
               document.title = out.join(' | ');
-            }, 2700);
-          }, 1500);
+            }, 3300);
+          }, 800);
         }, 700);
       }, 800);
     }, 600);

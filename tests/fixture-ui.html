@@ -92,12 +92,26 @@
         report('reasoning level saves', saved.reasoningEffort === 'high');
         report('max_tokens field is hidden', !root.getElementById('setMaxTokens'));
 
-        var cd = root.getElementById('setCooldown');
-        report('cooldown field defaults to 3', !!cd && cd.value === '3');
-        cd.value = '0';
-        cd.dispatchEvent(new Event('change', { bubbles: true }));
+        var dw = root.getElementById('setDwell');
+        report('dwell field defaults to 3', !!dw && dw.value === '3');
+        dw.value = '0';
+        dw.dispatchEvent(new Event('change', { bubbles: true }));
         saved = JSON.parse(localStorage.getItem('ameqp_ai_settings_v1') || '{}');
-        report('cooldown 0 disables pause and saves', saved.cooldownSeconds === 0);
+        report('dwell 0 disables pause and saves', saved.dwellSeconds === 0);
+
+        var rd = root.getElementById('setRandomDwell');
+        report('random dwell row hidden by default', root.getElementById('randomDwellRow').hidden === true);
+        rd.click();
+        report('random dwell row shown when checked', root.getElementById('randomDwellRow').hidden === false);
+        var dmin = root.getElementById('setDwellMin');
+        var dmax = root.getElementById('setDwellMax');
+        dmin.value = '2';
+        dmin.dispatchEvent(new Event('change', { bubbles: true }));
+        dmax.value = '5';
+        dmax.dispatchEvent(new Event('change', { bubbles: true }));
+        saved = JSON.parse(localStorage.getItem('ameqp_ai_settings_v1') || '{}');
+        report('random dwell enabled and range saved',
+          saved.randomDwell === true && saved.dwellMinSeconds === 2 && saved.dwellMaxSeconds === 5);
 
         var pre = document.createElement('pre');
         pre.id = 'results';

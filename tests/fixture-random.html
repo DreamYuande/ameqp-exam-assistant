@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMEQP random dwell fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  #qtype { font-weight: bold; display: inline-block; margin-right: 10px; }
+  #stem { display: block; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<div id="qtype">单选题1、</div>
+<label id="stem">第二题题干？</label>
+<div id="opts"><div>A.甲</div><div>B.乙</div><div>C.丙</div><div>D.丁</div></div>
+<div id="choices">
+  <label><input type="radio" name="ans" value="A"> A</label>
+  <label><input type="radio" name="ans" value="B"> B</label>
+  <label><input type="radio" name="ans" value="C"> C</label>
+  <label><input type="radio" name="ans" value="D"> D</label>
+</div>
+<div id="nav">
+  <a href="#" id="prev">上一题</a>
+  <a href="#" id="submit">交卷</a>
+  <a href="#" id="next">下一题</a>
+</div>
+
+<script>
+  localStorage.setItem('ameqp_ai_settings_v1', JSON.stringify({
+    provider: 'custom',
+    baseUrl: 'https://api.test/v1',
+    apiKey: 'test-key',
+    model: 'test-model',
+    reasoningEffort: 'default',
+    dwellSeconds: 1,
+    randomDwell: true,
+    dwellMinSeconds: 2,
+    dwellMaxSeconds: 2
+  }));
+</script>
+<script src="../ameqp-ai-assistant.user.js"></script>
+<script>
+  window.__nextClicked = 0;
+  document.getElementById('next').onclick = function () { window.__nextClicked++; return false; };
+
+  window.fetch = function () {
+    return Promise.resolve({
+      status: 200,
+      text: function () {
+        return Promise.resolve(JSON.stringify({
+          choices: [{ message: { content: '{"answer":"A","explain":"随机停留测试"}' } }]
+        }));
+      }
+    });
+  };
+
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var host = document.getElementById('ameqp-ai-root');
+      var root = host && host.shadowRoot;
+      var out = [];
+      function report(name, cond) { out.push((cond ? 'PASS ' : 'FAIL ') + name); }
+      var btnAuto = root.getElementById('btnAuto');
+
+      report('auto hint mentions random range before start',
+        root.getElementById('autoHint').textContent.indexOf('随机停留 2~2 秒') >= 0);
+      btnAuto.click();
+
+      setTimeout(function () {
+        var checked = document.querySelector('input[name="ans"][value="A"]').checked;
+        report('random dwell question answered immediately', checked === true);
+        var hint = root.getElementById('autoHint').textContent;
+        report('chosen random dwell is shown in hint', hint.indexOf('随机停留 2 秒') >= 0);
+        report('chosen random dwell is written to log',
+          root.getElementById('logBox').textContent.indexOf('随机停留 2 秒后进入下一题') >= 0);
+        report('next click waits for the chosen dwell', window.__nextClicked === 0);
+
+        setTimeout(function () {
+          report('next clicked after random dwell elapsed', window.__nextClicked === 1);
+          var pre = document.createElement('pre');
+          pre.id = 'results';
+          pre.textContent = out.join('\n');
+          document.body.appendChild(pre);
+          document.title = out.join(' | ');
+        }, 2200);
+      }, 700);
+    }, 600);
+  });
+</script>
+</body>
+</html>

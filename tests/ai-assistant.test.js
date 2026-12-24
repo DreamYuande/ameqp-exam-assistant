@@ -185,3 +185,17 @@ test('T22 解答题：识别题型并去掉“我的答案：”', () => {
   assert.equal(q.stem, '信息化战争的主要特征是什么？');
   assert.deepEqual(q.options, []);
 });
+
+test('isSwitchReport：只匹配 AiMarkHandler 的 switchEvent，不误伤 keepalive', () => {
+  global.location = { href: 'http://192.168.180.153/AMEQP/Webroot/lib/Lib_Online_Test_Info.aspx' };
+  try {
+    assert.equal(ai.isSwitchReport('../lib_ashx/AiMarkHandler.ashx?type=switchEvent&traSN=1'), true);
+    assert.equal(ai.isSwitchReport('../lib_ashx/AiMarkHandler.ashx?traSN=1&type=SWITCHEVENT'), true);
+    assert.equal(ai.isSwitchReport('http://192.168.180.153/AMEQP/Webroot/lib_ashx/AiMarkHandler.ashx?type=switchEvent'), true);
+    assert.equal(ai.isSwitchReport('../lib_ashx/AiMarkHandler.ashx?type=keepalive'), false);
+    assert.equal(ai.isSwitchReport('../lib_ashx/ExamTaskHandler.ashx?type=switchEvent'), false);
+    assert.equal(ai.isSwitchReport('../lib_ashx/AiMarkHandler.ashx?type=switchEventX'), false);
+  } finally {
+    delete global.location;
+  }
+});
