@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMEQP web search fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  #hdr { background: #0a6cff; color: #fff; padding: 10px; }
+  #qtype { font-weight: bold; display: inline-block; margin-right: 10px; }
+  #stem { display: block; margin-bottom: 8px; }
+  #opts div { margin: 4px 0; }
+</style>
+</head>
+<body>
+<div id="hdr">联网搜索验证</div>
+<div id="qbox">
+  <span id="qtype">单选题1、</span>
+  <label id="stem">（ ）就是运用军事力量,因势施谋,借势成事,最终达到高效益地取胜目的。</label>
+  <div id="opts">
+    <div>A.奇正</div>
+    <div>B.致人</div>
+    <div>C.虚实</div>
+    <div>D.任势</div>
+  </div>
+  <div id="choices">
+    <label><input type="radio" name="ans" value="A"> A</label>
+    <label><input type="radio" name="ans" value="B"> B</label>
+    <label><input type="radio" name="ans" value="C"> C</label>
+    <label><input type="radio" name="ans" value="D"> D</label>
+  </div>
+</div>
+<div id="nav">
+  <a href="#" id="prev">上一题</a>
+  <a href="#" id="submit">交卷</a>
+  <a href="#" id="next">下一题</a>
+</div>
+
+<script>
+  // 预先放入设置：开启联网搜索，避免点击“作答”时提示未配置。
+  localStorage.setItem('ameqp_ai_settings_v1', JSON.stringify({
+    provider: 'custom',
+    baseUrl: 'https://api.test/v1',
+    apiKey: 'test-key',
+    model: 'deepseek-flash',
+    reasoningEffort: 'default',
+    webSearch: true
+  }));
+</script>
+<script src="../ameqp-ai-assistant.user.js"></script>
+<script>
+  window.__calls = [];
+  window.__mode = 'none'; // none: 不搜索；search: 已搜索；unsupported: 接口不支持 tools
+
+  function jsonReply(obj, status) {
+    return {
+      status: status || 200,
+      text: function () { return Promise.resolve(JSON.stringify(obj)); }
+    };
+  }
+
+  window.fetch = function (url, opts) {
+    var body = opts && opts.body ? JSON.parse(opts.body) : {};
+    window.__calls.push({ url: url, body: body });
+
+    if (window.__mode === 'unsupported' && body.tools) {
+      return Promise.resolve(jsonReply({
+        error: { message: 'tools: `deepseek_web_search` is not supported with model deepseek-chat' }
+      }, 400));
+    }
+
+    var message = { content: '{"answer":"D","explain":"测试解析"}' };
+    if (window.__mode === 'search') {
+      message.server_tool_calls = [{
+        index: 0,
+        calls: [{
+          index: 0,
+          type: 'deepseek_web_search',
+          kind: 'search',
+          action: { type: 'search', queries: ['军事理论 任势'] },
+          sources: [{ type: 'url', url: 'https://example.com/a', title: '示例来源' }]
+        }]
+      }];
+      message.annotations = [{
+        type: 'url_citation',
+        url_citation: { url: 'https://example.com/a', title: '示例来源' }
+      }];
+    }
+    return Promise.resolve(jsonReply({ choices: [{ message: message }] }));
+  };
+
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      var host = document.getElementById('ameqp-ai-root');
+      var root = host && host.shadowRoot;
+      var out = [];
+      function report(name, cond) { out.push((cond ? 'PASS' : 'FAIL') + ' ' + name); }
+      function finish() {
+        var pre = document.createElement('pre');
+        pre.id = 'results';
+        pre.textContent = out.join('\n');
+        document.body.appendChild(pre);
+        document.title = out.join(' | ');
+      }
+
+      report('host mounted', !!host);
+      report('web search checkbox is on', root && root.getElementById('setWebSearch').checked === true);
+      report('idle status shows enabled', root && root.getElementById('searchStatus').textContent.indexOf('已开启') >= 0);
+
+      // 1. 开启联网但模型没有发起搜索
+      root.getElementById('btnAnswer').click();
+      setTimeout(function () {
+        report('request declares deepseek_web_search tool', window.__calls.length === 1 && Array.isArray(window.__calls[0].body.tools) && window.__calls[0].body.tools[0].type === 'deepseek_web_search');
+        report('answer D shown', root.getElementById('ansMain').textContent === 'D');
+        report('status says model did not search', root.getElementById('searchStatus').textContent === '本次未联网：模型未发起搜索');
+
+        // 2. 模型实际发起联网搜索
+        window.__mode = 'search';
+        root.getElementById('btnAnswer').click();
+        setTimeout(function () {
+          report('second request still declares tool', window.__calls.length === 2 && Array.isArray(window.__calls[1].body.tools));
+          report('status says searched with 1 source', root.getElementById('searchStatus').textContent === '本次已联网搜索（1 个来源）');
+          report('status title lists queries', root.getElementById('searchStatus').title.indexOf('军事理论 任势') >= 0);
+
+          // 3. 接口不支持 tools：先带 tools 失败，再自动回退为不带 tools 重试
+          window.__mode = 'unsupported';
+          root.getElementById('btnAnswer').click();
+          setTimeout(function () {
+            report('fallback retries without tools', window.__calls.length === 4 && Array.isArray(window.__calls[2].body.tools) && window.__calls[3].body.tools === undefined);
+            report('answer still applied after fallback', root.getElementById('ansMain').textContent === 'D');
+            report('status says unsupported fallback', root.getElementById('searchStatus').textContent === '本次未联网：接口不支持，已回退为不联网');
+            report('checkbox auto unchecked', root.getElementById('setWebSearch').checked === false);
+            var saved = null;
+            try { saved = JSON.parse(localStorage.getItem('ameqp_ai_settings_v1')); } catch (e) { saved = null; }
+            report('webSearch saved false after fallback', !!(saved && saved.webSearch === false));
+
+            finish();
+          }, 1200);
+        }, 800);
+      }, 800);
+    }, 600);
+  });
+</script>
+</body>
+</html>

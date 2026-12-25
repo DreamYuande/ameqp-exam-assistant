@@ -199,3 +199,100 @@ test('isSwitchReport：只匹配 AiMarkHandler 的 switchEvent，不误伤 keepa
     delete global.location;
   }
 });
+
+test('buildChatPayload：默认不声明联网工具，开启后声明 deepseek_web_search', () => {
+  const q = ai.parseVisibleText(PAGE_TEXT);
+  const base = { model: 'deepseek-flash', reasoningEffort: 'high' };
+  const plain = ai.buildChatPayload(base, q, false);
+  assert.equal(plain.tools, undefined);
+  assert.equal(plain.reasoning_effort, 'high');
+  assert.equal(plain.max_tokens, 8192);
+  const web = ai.buildChatPayload(base, q, true);
+  assert.deepEqual(web.tools, [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }]);
+  assert.equal(web.model, 'deepseek-flash');
+  assert.equal(web.messages.length, 2);
+});
+
+test('detectWebSearchInfo：识别 server_tool_calls / annotations 中的联网结果', () => {
+  const data = {
+    choices: [{
+      message: {
+        content: '{"answer":"D","explain":"ok"}',
+        server_tool_calls: [{
+          index: 0,
+          calls: [{
+            index: 0,
+            type: 'deepseek_web_search',
+            kind: 'search',
+            action: { type: 'search', queries: ['军事理论 任势'] },
+            sources: [{ type: 'url', url: 'https://example.com/a', title: 'A' }]
+          }]
+        }],
+        annotations: [{ type: 'url_citation', url_citation: { url: 'https://example.com/a', title: 'A' } }]
+      }
+    }]
+  };
+  const info = ai.detectWebSearchInfo(data);
+  assert.equal(info.used, true);
+  assert.deepEqual(info.queries, ['军事理论 任势']);
+  assert.equal(info.sources.length, 1);
+  assert.equal(info.sources[0].url, 'https://example.com/a');
+  assert.equal(info.citations, 1);
+  assert.equal(ai.detectWebSearchInfo({ choices: [{ message: { content: 'x' } }] }).used, false);
+  const annotationsOnly = ai.detectWebSearchInfo({
+    choices: [{ message: { annotations: [{ type: 'url_citation', url_citation: { url: 'https://example.com/b' } }] } }]
+  });
+  assert.equal(annotationsOnly.used, true);
+  assert.equal(annotationsOnly.sources[0].url, 'https://example.com/b');
+});
+
+test('isWebSearchUnsupportedError：仅把工具相关报错判为不支持', () => {
+  assert.equal(ai.isWebSearchUnsupportedError(400, JSON.stringify({
+    error: { message: 'tools: `deepseek_web_search` is not supported with model deepseek-chat' }
+  })), true);
+  assert.equal(ai.isWebSearchUnsupportedError(400, JSON.stringify({
+    error: { message: "Unrecognized request argument supplied: tools" }
+  })), true);
+  assert.equal(ai.isWebSearchUnsupportedError(400, JSON.stringify({
+    error: { message: 'Content Exists Risk' }
+  })), false);
+  assert.equal(ai.isWebSearchUnsupportedError(401, JSON.stringify({
+    error: { message: 'deepseek_web_search' }
+  })), false);
+  assert.equal(ai.isWebSearchUnsupportedError(200, '{}'), false);
+});
+
+test('searchStatusView：首页联网状态文案', () => {
+  assert.equal(
+    ai.searchStatusView({ requested: true, used: true, sources: [{ url: 'a' }, { url: 'b' }], queries: ['x'] }, true, false).text,
+    '本次已联网搜索（2 个来源）'
+  );
+  assert.equal(
+    ai.searchStatusView({ requested: true, used: false, sources: [] }, true, false).text,
+    '本次未联网：模型未发起搜索'
+  );
+  assert.equal(
+    ai.searchStatusView({ requested: false, used: false, fallback: true, error: 'bad' }, false, true).text,
+    '本次未联网：接口不支持，已回退为不联网'
+  );
+  assert.equal(ai.searchStatusView(null, false, false).text, '联网搜索：未开启');
+  assert.equal(ai.searchStatusView(null, true, false).text, '联网搜索：已开启，等待作答');
+});
+
+test('pageRole：区分考试页、门户主页与其他页面', () => {
+  const cases = [
+    ['http://192.168.180.153/ameqp/Webroot/Default.aspx', 'portal'],
+    ['http://192.168.180.153/AMEQP/Webroot/Default.aspx?ReturnUrl=%2fameqp%2fWebroot%2fDefault.aspx', 'portal'],
+    ['http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Info.aspx?t=1', 'exam'],
+    ['http://192.168.180.153/AMEQP/Webroot/lib/Lib_Online_Test_Enter.aspx', 'exam'],
+    ['https://example.com/', 'other']
+  ];
+  for (const [href, expected] of cases) {
+    global.location = { href, pathname: new URL(href).pathname };
+    try {
+      assert.equal(ai.pageRole(), expected, href);
+    } finally {
+      delete global.location;
+    }
+  }
+});

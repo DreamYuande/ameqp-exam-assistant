@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         AMEQP 考试助手（防切屏 + AI 作答）
 // @namespace    local.ameqp.ai
-// @version      2.1.0
-// @description  拦截 switchEvent 上报保留保活；读取当前题目并调用 DeepSeek / OpenAI 兼容接口作答，支持手动作答、下一题与自动作答
+// @version      2.3.0
+// @description  拦截 switchEvent 上报保留保活；读取当前题目并调用 DeepSeek / OpenAI 兼容接口作答，支持联网搜索回退、手动作答、下一题与自动作答；门户主页可提前配置 API
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Info.aspx*
 // @match        http://192.168.180.153/ameqp/Webroot/lib/Lib_Online_Test_Enter.aspx*
 // @match        http://192.168.180.153/AMEQP/Webroot/lib/Lib_Online_Test_Info.aspx*
 // @match        http://192.168.180.153/AMEQP/Webroot/lib/Lib_Online_Test_Enter.aspx*
+// @match        http://192.168.180.153/ameqp/Webroot/Default.aspx*
+// @match        http://192.168.180.153/AMEQP/Webroot/Default.aspx*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -19,7 +21,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.1.0';
+  var VERSION = '2.3.0';
   var STORE_KEY = 'ameqp_ai_settings_v1';
   var RUNTIME_KEY = 'ameqp_ai_runtime_v1';
   var PANEL_KEY = 'ameqp_ai_panel_v1';
@@ -33,6 +35,7 @@
     apiKey: '',
     model: 'deepseek-chat',
     reasoningEffort: 'default',
+    webSearch: false,
     dwellSeconds: 3,
     randomDwell: false,
     dwellMinSeconds: 3,
@@ -98,6 +101,15 @@
     } catch (e) {
       return /AiMarkHandler\.ashx\?[^#]*type=switchEvent(?:&|#|$)/i.test(url);
     }
+  }
+
+  // 页面角色：exam=考试页；portal=门户主页（只提供设置/日志，不启用作答）；other=其他（按是否有题目判断）。
+  function pageRole() {
+    var path = '';
+    try { path = String(location.pathname || ''); } catch (e) { path = ''; }
+    if (/\/lib\/Lib_Online_Test_(?:Info|Enter)\.aspx$/i.test(path)) return 'exam';
+    if (/\/Webroot\/Default\.aspx$/i.test(path)) return 'portal';
+    return 'other';
   }
 
   // 把 document.body.innerText 解析为题目；兼容题干多行、选项换行、选项与题干同一行。
@@ -313,6 +325,104 @@
     ];
   }
 
+  // 构造 /chat/completions 请求体；开启联网搜索时声明 DeepSeek 服务端联网工具。
+  function buildChatPayload(settings, q, useWebSearch) {
+    var payload = {
+      model: settings.model,
+      messages: buildMessages(q),
+      temperature: FIXED_TEMPERATURE,
+      max_tokens: FIXED_MAX_TOKENS,
+      stream: false
+    };
+    if (settings.reasoningEffort && settings.reasoningEffort !== 'default') {
+      payload.reasoning_effort = settings.reasoningEffort;
+    }
+    if (useWebSearch) {
+      payload.tools = [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }];
+    }
+    return payload;
+  }
+
+  // 从响应里判断模型这一步是否真的发起了联网搜索，并收集搜索词与来源。
+  function detectWebSearchInfo(data) {
+    var info = { used: false, queries: [], sources: [], citations: 0 };
+    var message = data && data.choices && data.choices[0] && data.choices[0].message;
+    if (!message) return info;
+    var seen = {};
+    function addSource(title, url) {
+      var u = String(url || '').trim();
+      if (!u || seen[u]) return;
+      seen[u] = true;
+      info.sources.push({ title: String(title || '').trim(), url: u });
+    }
+    if (Array.isArray(message.server_tool_calls)) {
+      message.server_tool_calls.forEach(function (step) {
+        var calls = step && Array.isArray(step.calls) ? step.calls : [];
+        calls.forEach(function (c) {
+          if (!c || (c.type !== 'deepseek_web_search' && c.type !== 'deepseek_read_url')) return;
+          info.used = true;
+          if (c.action && Array.isArray(c.action.queries)) {
+            c.action.queries.forEach(function (q) {
+              var qs = String(q == null ? '' : q).trim();
+              if (qs && info.queries.indexOf(qs) < 0) info.queries.push(qs);
+            });
+          }
+          if (Array.isArray(c.sources)) {
+            c.sources.forEach(function (s) { if (s) addSource(s.title, s.url); });
+          }
+        });
+      });
+    }
+    if (Array.isArray(message.annotations)) {
+      message.annotations.forEach(function (a) {
+        if (!a || a.type !== 'url_citation') return;
+        info.used = true;
+        info.citations += 1;
+        var uc = a.url_citation || {};
+        addSource(uc.title, uc.url);
+      });
+    }
+    return info;
+  }
+
+  // 判断错误是否因为接口/模型不支持服务端联网工具，用于回退到不联网请求。
+  function isWebSearchUnsupportedError(status, text) {
+    if (status !== 400 && status !== 404 && status !== 422) return false;
+    var raw = String(text == null ? '' : text);
+    var msg = '';
+    try {
+      var j = JSON.parse(raw);
+      if (j && j.error) msg = j.error.message || j.error.msg || (typeof j.error === 'string' ? j.error : JSON.stringify(j.error));
+      else if (j && j.message) msg = j.message;
+    } catch (e) { /* 非 JSON 时用原文匹配 */ }
+    if (!msg) msg = raw;
+    if (/deepseek_web_search|deepseek_read_url|web_search/i.test(msg)) return true;
+    return /\btools?\b/i.test(msg) && /(unsupported|not\s+support|not\s+allowed|unknown|unrecognized|invalid|unexpected|not\s+available|不支持|无法识别|未知)/i.test(msg);
+  }
+
+  // 首页“本次是否联网”的展示文案；info 为 null 表示当前还没有作答结果。
+  function searchStatusView(info, enabled, unsupported) {
+    if (info) {
+      if (info.fallback || (unsupported && !info.used && !info.requested)) {
+        return { text: '本次未联网：接口不支持，已回退为不联网', cls: 'warn', title: info.error || '' };
+      }
+      if (info.used) {
+        var n = (info.sources || []).length;
+        return {
+          text: '本次已联网搜索' + (n ? '（' + n + ' 个来源）' : ''),
+          cls: 'used',
+          title: info.queries && info.queries.length ? '搜索词：' + info.queries.join('；') : ''
+        };
+      }
+      if (info.requested) return { text: '本次未联网：模型未发起搜索', cls: 'none', title: '' };
+      return { text: '本次未联网：未开启联网搜索', cls: 'none', title: '' };
+    }
+    if (unsupported) return { text: '联网搜索：接口不支持，已回退为不联网', cls: 'warn', title: '' };
+    return enabled
+      ? { text: '联网搜索：已开启，等待作答', cls: 'none', title: '' }
+      : { text: '联网搜索：未开启', cls: 'none', title: '' };
+  }
+
   // ---------------------------------------------------------------------------
   // 存储与网络
   // ---------------------------------------------------------------------------
@@ -349,6 +459,7 @@
     s.reasoningEffort = REASONING_LEVELS.indexOf(String(s.reasoningEffort || 'default')) >= 0
       ? String(s.reasoningEffort || 'default')
       : 'default';
+    s.webSearch = !!s.webSearch;
     // 旧版 cooldownSeconds 是“作答前等待”，迁移为“作答后停留”。
     var src = o || {};
     var dwellRaw = src.dwellSeconds != null ? src.dwellSeconds : src.cooldownSeconds;
@@ -491,39 +602,80 @@
     return 'HTTP ' + res.status + (msg ? '：' + msg : '');
   }
 
-  function callChat(settings, q) {
-    var url = joinUrl(settings.baseUrl, '/chat/completions');
-    var payload = {
-      model: settings.model,
-      messages: buildMessages(q),
-      temperature: FIXED_TEMPERATURE,
-      max_tokens: FIXED_MAX_TOKENS,
-      stream: false
-    };
-    if (settings.reasoningEffort && settings.reasoningEffort !== 'default') {
-      payload.reasoning_effort = settings.reasoningEffort;
-    }
+  function webSupportKey(settings) {
+    return String(settings.baseUrl || '').replace(/\/+$/, '') + '|' + String(settings.model || '');
+  }
+
+  function sendChatRequest(settings, q, useWebSearch) {
+    var payload = buildChatPayload(settings, q, useWebSearch);
     return gmRequest({
       method: 'POST',
-      url: url,
+      url: joinUrl(settings.baseUrl, '/chat/completions'),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': 'Bearer ' + settings.apiKey
       },
       data: JSON.stringify(payload),
       timeout: 60000
-    }).then(function (res) {
-      if (res.status < 200 || res.status >= 300) throw new Error(apiError(res));
-      var data = null;
-      try { data = JSON.parse(res.text); } catch (e) { throw new Error('接口返回不是合法 JSON'); }
-      var msg = data && data.choices && data.choices[0] && data.choices[0].message;
-      var content = msg && msg.content;
-      if (Array.isArray(content)) {
-        content = content.map(function (p) { return p && p.text ? p.text : ''; }).join('');
-      }
-      if (!content) throw new Error('接口返回中没有 choices[0].message.content');
-      return parseAiContent(content);
     });
+  }
+
+  function readChatContent(data) {
+    var msg = data && data.choices && data.choices[0] && data.choices[0].message;
+    var content = msg && msg.content;
+    if (Array.isArray(content)) {
+      content = content.map(function (p) { return p && p.text ? p.text : ''; }).join('');
+    }
+    return content;
+  }
+
+  // 当前接口/模型不支持联网工具：关闭开关并记住该接口，后续回退为不联网请求。
+  function markWebSearchUnsupported(settings, reason) {
+    state.searchUnsupportedKey = webSupportKey(settings);
+    state.searchUnsupportedMessage = reason || '';
+    if (state.settings) state.settings.webSearch = false;
+    saveSettings(state.settings || settings);
+    if (ui.webSearch) ui.webSearch.checked = false;
+    if (ui.searchStatus) renderSearchStatus();
+  }
+
+  async function callChat(settings, q) {
+    var key = webSupportKey(settings);
+    var wantSearch = !!settings.webSearch;
+    var rememberedUnsupported = wantSearch && state.searchUnsupportedKey === key;
+    if (rememberedUnsupported) wantSearch = false;
+
+    var res = await sendChatRequest(settings, q, wantSearch);
+    var fallback = rememberedUnsupported;
+    var fallbackReason = rememberedUnsupported ? (state.searchUnsupportedMessage || '') : '';
+    if (wantSearch && isWebSearchUnsupportedError(res.status, res.text)) {
+      fallbackReason = apiError(res);
+      log('接口不支持联网搜索，已回退为不联网：' + fallbackReason);
+      markWebSearchUnsupported(settings, fallbackReason);
+      res = await sendChatRequest(settings, q, false);
+      wantSearch = false;
+      fallback = true;
+    }
+    if (res.status < 200 || res.status >= 300) throw new Error(apiError(res));
+    var data = null;
+    try { data = JSON.parse(res.text); } catch (e) { throw new Error('接口返回不是合法 JSON'); }
+    var content = readChatContent(data);
+    if (!content) throw new Error('接口返回中没有 choices[0].message.content');
+
+    var parsed = parseAiContent(content);
+    var info = wantSearch
+      ? detectWebSearchInfo(data)
+      : { used: false, queries: [], sources: [], citations: 0 };
+    parsed.search = {
+      requested: wantSearch,
+      used: info.used,
+      fallback: fallback,
+      error: fallback ? fallbackReason : '',
+      queries: info.queries,
+      sources: info.sources,
+      citations: info.citations
+    };
+    return parsed;
   }
 
   // ---------------------------------------------------------------------------
@@ -834,12 +986,16 @@
     lastError: '',
     currentKey: '',
     lastAnswer: null,
+    lastSearch: null,
+    searchUnsupportedKey: '',
+    searchUnsupportedMessage: '',
     auto: null,
     models: [],
     panel: null,
     shieldSeen: false,
     shieldGuard: false,
-    mounting: false
+    mounting: false,
+    examMode: false
   };
 
   var ui = {};
@@ -899,6 +1055,9 @@
 .answer-card { padding: 6px 8px; background: #f5f6ff; border: 1px solid #e3e7fa; border-radius: 8px; }
 #ansMain { font-size: 14px; font-weight: 700; color: #4e59c5; white-space: pre-wrap; word-break: break-word; max-height: 64px; overflow-y: auto; }
 #ansExplain { margin-top: 2px; font-size: 11px; color: #6a7588; white-space: pre-wrap; word-break: break-word; max-height: 48px; overflow-y: auto; }
+.search-status { margin-top: 4px; padding-top: 4px; border-top: 1px dashed #dfe4f5; font-size: 10.5px; line-height: 1.45; color: #6a7588; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-status.used { color: #15803d; font-weight: 600; }
+.search-status.warn { color: #b45309; font-weight: 600; }
 .btn-row { display: flex; gap: 7px; margin: 8px 0 6px; }
 .btn { flex: 1; border: 0; border-radius: 7px; padding: 6px 10px; font: inherit; font-weight: 500; cursor: pointer; background: #eef1f7; color: #263249; }
 .btn:hover { background: #e5e9f5; }
@@ -1012,6 +1171,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     var qStem = el('div', { id: 'qStem', text: '正在读取当前页面…' });
     var ansMain = el('div', { id: 'ansMain', text: '—' });
     var ansExplain = el('div', { id: 'ansExplain', text: '' });
+    var searchStatus = el('div', { id: 'searchStatus', class: 'search-status none', text: '联网搜索：未开启' });
     var btnAnswer = el('button', { class: 'btn primary', id: 'btnAnswer', text: '作答' });
     var btnNext = el('button', { class: 'btn', id: 'btnNext', text: '下一题' });
     var btnAuto = el('button', { class: 'btn auto', id: 'btnAuto', text: '▶ 自动作答' });
@@ -1022,7 +1182,8 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       el('div', { class: 'card answer-card' }, [
         el('div', { class: 'cap' }, ['AI 答案', el('span', { class: 'muted', text: '由当前题目生成' })]),
         ansMain,
-        ansExplain
+        ansExplain,
+        searchStatus
       ]),
       el('div', { class: 'btn-row' }, [btnAnswer, btnNext]),
       btnAuto,
@@ -1055,6 +1216,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       el('option', { value: 'medium', text: '中 (medium)' }),
       el('option', { value: 'high', text: '高 (high)' })
     ]);
+    var webSearchCheckbox = el('input', { type: 'checkbox', id: 'setWebSearch' });
     var dwellInput = el('input', { type: 'number', id: 'setDwell', min: '0', max: '120', step: '1', inputmode: 'numeric' });
     var randomDwellCheckbox = el('input', { type: 'checkbox', id: 'setRandomDwell' });
     var dwellMinInput = el('input', { type: 'number', id: 'setDwellMin', min: '0', max: '120', step: '1', inputmode: 'numeric', placeholder: '最小秒' });
@@ -1094,6 +1256,11 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       el('div', { class: 'field' }, [
         el('label', { class: 'cap', text: '思考等级' }),
         reasoningSel
+      ]),
+      el('div', { class: 'field' }, [
+        el('label', { class: 'cap', text: '联网搜索' }),
+        el('label', { class: 'random-row' }, [webSearchCheckbox, '启用联网搜索']),
+        el('div', { class: 'hint', text: '需接口支持 DeepSeek 联网工具（如 deepseek-flash 模型）；模型自行决定是否搜索，接口不支持时自动回退为不联网' })
       ]),
       el('div', { class: 'field' }, [
         el('label', { class: 'cap', text: '作答后停留（秒）' }),
@@ -1144,6 +1311,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     ui.qStem = qStem;
     ui.ansMain = ansMain;
     ui.ansExplain = ansExplain;
+    ui.searchStatus = searchStatus;
     ui.btnAnswer = btnAnswer;
     ui.btnNext = btnNext;
     ui.btnAuto = btnAuto;
@@ -1156,6 +1324,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     ui.modelSelect = modelSelect;
     ui.modelCustom = modelCustom;
     ui.reasoning = reasoningSel;
+    ui.webSearch = webSearchCheckbox;
     ui.dwell = dwellInput;
     ui.randomDwell = randomDwellCheckbox;
     ui.dwellMin = dwellMinInput;
@@ -1174,6 +1343,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     renderLogs();
     updateAutoButton();
     updateHeaderStatus();
+    setBusyUI(false);
   }
 
   function enableDrag(handle) {
@@ -1270,6 +1440,10 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     ui.baseUrl.addEventListener('change', applyFormToSettings);
     ui.apiKey.addEventListener('change', applyFormToSettings);
     ui.reasoning.addEventListener('change', applyFormToSettings);
+    ui.webSearch.addEventListener('change', function () {
+      if (ui.webSearch.checked) state.searchUnsupportedKey = '';
+      applyFormToSettings();
+    });
     ui.dwell.addEventListener('change', function () {
       applyFormToSettings();
       updateAutoHint();
@@ -1325,6 +1499,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     ui.apiKey.value = s.apiKey;
     renderModelSelect(s.model);
     ui.reasoning.value = s.reasoningEffort || 'default';
+    ui.webSearch.checked = !!s.webSearch;
     ui.dwell.value = String(s.dwellSeconds);
     ui.randomDwell.checked = !!s.randomDwell;
     ui.dwellMin.value = String(s.dwellMinSeconds);
@@ -1384,6 +1559,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       apiKey: ui.apiKey.value,
       model: getSelectedModel(),
       reasoningEffort: ui.reasoning.value,
+      webSearch: ui.webSearch.checked,
       dwellSeconds: ui.dwell.value,
       randomDwell: ui.randomDwell.checked,
       dwellMinSeconds: ui.dwellMin.value,
@@ -1395,6 +1571,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     state.settings = readFormSettings();
     saveSettings(state.settings);
     updateHeaderStatus();
+    renderSearchStatus();
   }
 
   function updateAutoHint() {
@@ -1478,9 +1655,11 @@ footer svg { fill: currentColor; flex-shrink: 0; }
   function renderQuestion(q) {
     if (!ui.qType) return;
     if (!q) {
-      ui.qType.textContent = '未检测到题目';
+      ui.qType.textContent = state.examMode ? '未检测到题目' : '非考试页';
       ui.qNum.textContent = '';
-      ui.qStem.textContent = '当前页面未识别到题目。';
+      ui.qStem.textContent = state.examMode
+        ? '当前页面未识别到题目。'
+        : '当前不是考试页，请到「设置」配置 API；进入考试页后自动启用作答。';
       return;
     }
     ui.qType.textContent = q.type + (q.kind === 'multi' ? '（多选）' : '');
@@ -1497,15 +1676,31 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     if (state.busy) {
       ui.ansMain.textContent = '思考中…';
       ui.ansExplain.textContent = '';
-      return;
-    }
-    if (!state.lastAnswer) {
+    } else if (!state.lastAnswer) {
       ui.ansMain.textContent = '—';
       ui.ansExplain.textContent = '';
-      return;
+    } else {
+      ui.ansMain.textContent = state.lastAnswer.answer || '—';
+      ui.ansExplain.textContent = state.lastAnswer.explain || '';
     }
-    ui.ansMain.textContent = state.lastAnswer.answer || '—';
-    ui.ansExplain.textContent = state.lastAnswer.explain || '';
+    renderSearchStatus();
+  }
+
+  function renderSearchStatus() {
+    if (!ui.searchStatus) return;
+    var s = state.settings || {};
+    var unsupported = !!(s.baseUrl && state.searchUnsupportedKey === webSupportKey(s));
+    var view;
+    if (state.busy && !unsupported) {
+      view = s.webSearch
+        ? { text: '联网搜索：请求中…', cls: 'none', title: '' }
+        : { text: '联网搜索：未开启', cls: 'none', title: '' };
+    } else {
+      view = searchStatusView(state.lastSearch, !!s.webSearch, unsupported);
+    }
+    ui.searchStatus.textContent = view.text;
+    ui.searchStatus.className = 'search-status ' + (view.cls || 'none');
+    ui.searchStatus.title = view.title || '';
   }
 
   function renderLogs() {
@@ -1547,11 +1742,13 @@ footer svg { fill: currentColor; flex-shrink: 0; }
   }
 
   function setBusyUI(busy) {
+    var exam = !!state.examMode;
     if (ui.btnAnswer) {
-      ui.btnAnswer.disabled = busy;
+      ui.btnAnswer.disabled = busy || !exam;
       ui.btnAnswer.textContent = busy ? '作答中…' : '作答';
     }
-    if (ui.btnNext) ui.btnNext.disabled = busy;
+    if (ui.btnNext) ui.btnNext.disabled = busy || !exam;
+    if (ui.btnAuto) ui.btnAuto.disabled = !exam;
   }
 
   async function checkModels(fillList) {
@@ -1597,6 +1794,7 @@ footer svg { fill: currentColor; flex-shrink: 0; }
     state.busy = true;
     state.lastError = '';
     state.lastAnswer = null;
+    state.lastSearch = null;
     setBusyUI(true);
     renderAnswer();
     updateAutoHint();
@@ -1621,9 +1819,15 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       }
       var applied = applyAnswer(q, rawAnswer);
       state.lastAnswer = { answer: rawAnswer, explain: ai.explain || '' };
+      state.lastSearch = ai.search || null;
       renderAnswer();
       if (!applied.ok) throw new Error(applied.message);
       log('已作答：' + applied.label, 'ok');
+      if (ai.search && ai.search.used) {
+        log('联网搜索：已使用' + (ai.search.sources && ai.search.sources.length ? '（' + ai.search.sources.length + ' 个来源）' : ''), 'ok');
+      } else if (ai.search && ai.search.requested) {
+        log('联网搜索：模型未发起搜索，本次未联网');
+      }
 
       if (state.auto.running && opts && opts.auto) {
         var dwellSec = chooseDwellSeconds();
@@ -1700,13 +1904,18 @@ footer svg { fill: currentColor; flex-shrink: 0; }
   function tick() {
     if (state.mounting) return;
     updateShieldStatus();
+    var role = pageRole();
     var q = null;
-    try { q = readQuestion(); } catch (e) { q = null; }
+    if (role !== 'portal') {
+      try { q = readQuestion(); } catch (e) { q = null; }
+    }
+    state.examMode = role === 'exam' || (role !== 'portal' && !!q);
 
     if (q) {
       if (q.key !== state.currentKey) {
         state.currentKey = q.key;
         state.lastAnswer = null;
+        state.lastSearch = null;
         renderAnswer();
       }
       renderQuestion(q);
@@ -1736,11 +1945,23 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       if (state.mounting || document.getElementById('ameqp-ai-root')) return;
       state.mounting = true;
       try {
+        var role = pageRole();
+        if (role === 'portal') {
+          state.examMode = false;
+        } else if (role === 'exam') {
+          state.examMode = true;
+        } else {
+          var initialQ = null;
+          try { initialQ = readQuestion(); } catch (e0) { initialQ = null; }
+          state.examMode = !!initialQ;
+        }
         buildUI();
+        if (!state.examMode) switchTab('settings');
         setInterval(tick, 500);
         state.mounting = false;
         tick();
         log('AMEQP 考试助手 v' + VERSION + ' 已启动（防切屏 + AI 作答）', 'ok');
+        if (!state.examMode) log('当前不是考试页：可在“设置”中配置 API，进入考试页后自动启用作答', 'ok');
       } catch (err) {
         state.mounting = false;
         throw err;
@@ -1763,8 +1984,13 @@ footer svg { fill: currentColor; flex-shrink: 0; }
       questionKind: questionKind,
       questionKey: questionKey,
       buildMessages: buildMessages,
+      buildChatPayload: buildChatPayload,
+      detectWebSearchInfo: detectWebSearchInfo,
+      isWebSearchUnsupportedError: isWebSearchUnsupportedError,
+      searchStatusView: searchStatusView,
       stripThink: stripThink,
-      isSwitchReport: isSwitchReport
+      isSwitchReport: isSwitchReport,
+      pageRole: pageRole
     };
     return;
   }
